@@ -898,6 +898,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     alert(data.message || '操作失败');
                 }
                 break;
+            case 'messageBlocked':
+                alert(data.reason || '消息包含违规内容，已被拦截');
+                break;
             case 'message':
                 allMessages.push(data);
                 addMessage(data);

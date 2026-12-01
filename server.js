@@ -5,6 +5,7 @@ const path = require('path');
 const WebSocket = require('ws');
 const url = require('url');
 const { validateNickname } = require('./nickname-policy');
+const { checkText: checkMessageText } = require('./content-policy');
 
 const PORT = process.env.PORT || 3000;
 const UPLOAD_DIR = './uploads';
@@ -222,6 +223,11 @@ wss.on('connection', (ws) => {
                 }));
                 
             } else if (data.type === 'message') {
+                const contentAudit = checkMessageText(data.content);
+                if (!contentAudit.ok) {
+                    ws.send(JSON.stringify({ type: 'messageBlocked', reason: contentAudit.reason, code: 'content_violation' }));
+                    return;
+                }
                 const timestamp = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
                 const roomMsgs = getRoomMessages(currentRoom);
                 const messageData = {
@@ -267,6 +273,12 @@ wss.on('connection', (ws) => {
                 broadcastToRoom(currentRoom, messageData);
                 
             } else if (data.type === 'fileMessage') {
+                let fileAudit = checkMessageText(data.fileName);
+                if (fileAudit.ok) fileAudit = checkMessageText(data.content);
+                if (!fileAudit.ok) {
+                    ws.send(JSON.stringify({ type: 'messageBlocked', reason: fileAudit.reason, code: 'content_violation' }));
+                    return;
+                }
                 const timestamp = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
                 const roomMsgs = getRoomMessages(currentRoom);
                 const messageData = {
@@ -312,6 +324,11 @@ wss.on('connection', (ws) => {
                 ws.send(JSON.stringify(messageData));
                 
             } else if (data.type === 'privateMessage') {
+                const contentAudit = checkMessageText(data.content);
+                if (!contentAudit.ok) {
+                    ws.send(JSON.stringify({ type: 'messageBlocked', reason: contentAudit.reason, code: 'content_violation' }));
+                    return;
+                }
                 const timestamp = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
                 const messageData = {
                     type: 'privateMessage',
@@ -539,6 +556,11 @@ wss.on('connection', (ws) => {
                     from: username
                 });
             } else if (data.type === 'locationMessage') {
+                const contentAudit = checkMessageText(data.content);
+                if (!contentAudit.ok) {
+                    ws.send(JSON.stringify({ type: 'messageBlocked', reason: contentAudit.reason, code: 'content_violation' }));
+                    return;
+                }
                 const timestamp = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
                 const roomMsgs = getRoomMessages(currentRoom);
                 const messageData = {
