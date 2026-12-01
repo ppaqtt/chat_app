@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>极简聊天室</title>
     <link rel="icon" href="favicon.ico" type="image/x-icon">
+    <link rel="stylesheet" href="/vendor/github-dark.css">
     <style>
         /* 动态背景动画 */
         @keyframes blobMove {
@@ -5960,6 +5961,128 @@
         .online-status-color.online { background: rgba(74, 222, 128, 0.2); color: #4ade80; border: 1px solid rgba(74, 222, 128, 0.3); }
         .online-status-color.offline { background: rgba(148, 163, 184, 0.15); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.25); }
 
+        /* ===== Markdown / 代码块 ===== */
+        .message-bubble .markdown-body { line-height: 1.65; word-break: break-word; }
+        .message-bubble .markdown-body p { margin: 0 0 6px; }
+        .message-bubble .markdown-body p:last-child { margin-bottom: 0; }
+        .message-bubble .markdown-body pre {
+            margin: 8px 0; padding: 12px; border-radius: 10px;
+            background: #0d1117; overflow-x: auto; border: 1px solid rgba(255,255,255,0.08);
+        }
+        .message-bubble .markdown-body pre code { padding: 0; background: transparent; font-size: 13px; }
+        .message-bubble .markdown-body code {
+            background: rgba(110,118,129,0.3); padding: 2px 5px; border-radius: 4px;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px;
+        }
+        .message-bubble .markdown-body a { color: #22d3ee; text-decoration: underline; }
+        .message-bubble .markdown-body blockquote {
+            border-left: 3px solid var(--primary-color); margin: 6px 0; padding-left: 10px; color: var(--text-secondary);
+        }
+        .message-bubble .markdown-body ul, .message-bubble .markdown-body ol { margin: 6px 0; padding-left: 22px; }
+        .message-bubble .markdown-body table { border-collapse: collapse; margin: 6px 0; }
+        .message-bubble .markdown-body th, .message-bubble .markdown-body td {
+            border: 1px solid rgba(255,255,255,0.15); padding: 4px 8px;
+        }
+        .message-bubble .markdown-body img { max-width: 100%; border-radius: 8px; }
+
+        /* ===== 语音消息 ===== */
+        .voice-message { display: flex; align-items: center; gap: 10px; min-width: 170px; }
+        .voice-play-btn {
+            width: 34px; height: 34px; border-radius: 50%; border: none; cursor: pointer;
+            background: rgba(255,255,255,0.18); color: #fff; font-size: 14px; flex: 0 0 auto;
+        }
+        .voice-play-btn:hover { background: rgba(255,255,255,0.3); }
+        .voice-waveform { display: flex; align-items: center; gap: 2px; height: 28px; flex: 1; }
+        .voice-bar { width: 3px; border-radius: 2px; background: rgba(255,255,255,0.45); height: 20%; }
+        .voice-bar.passed { background: #67e8f9; }
+        .voice-duration { font-size: 12px; opacity: 0.8; }
+        .voice-recording-bar {
+            position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%);
+            display: none; align-items: center; gap: 10px; z-index: 260;
+            background: rgba(15,15,26,0.95); border: 1px solid rgba(239,68,68,0.5);
+            padding: 10px 16px; border-radius: 999px; color: #f1f5f9; font-size: 13px;
+            box-shadow: 0 8px 30px rgba(0,0,0,0.5);
+        }
+        .voice-recording-bar.active { display: flex; }
+        .recording-dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; animation: pulse 1s infinite; }
+        .voice-recording-bar button {
+            background: rgba(255,255,255,0.12); border: none; color: #f1f5f9;
+            border-radius: 8px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+        }
+
+        /* ===== 历史分页加载 ===== */
+        .history-loader { padding: 12px; text-align: center; font-size: 12px; color: var(--text-secondary); }
+
+        /* ===== 房间口令 ===== */
+        .room-create { flex-wrap: wrap; }
+        .room-create .room-password-input { flex: 1 1 100%; }
+        .room-item { display: flex; align-items: center; gap: 6px; }
+        .room-item .room-lock { margin-left: auto; font-size: 12px; opacity: 0.75; }
+
+        /* ===== 链接预览 ===== */
+        .link-preview-card {
+            display: block; margin-top: 8px; border: 1px solid var(--border-color);
+            border-radius: 10px; overflow: hidden; background: rgba(0,0,0,0.22);
+            text-decoration: none; color: inherit; max-width: 360px;
+        }
+        .link-preview-card img { display: block; width: 100%; max-height: 160px; object-fit: cover; }
+        .link-preview-body { padding: 10px; }
+        .link-preview-site { font-size: 11px; color: var(--accent-color); margin-bottom: 4px; }
+        .link-preview-title { font-size: 14px; font-weight: 600; margin-bottom: 4px; }
+        .link-preview-desc { font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+
+        /* ===== 管理员 ===== */
+        .admin-badge-inline { font-size: 11px; margin-left: 2px; }
+        .message-action-btn.admin-delete { color: #f87171; }
+        .admin-panel {
+            position: absolute; top: 60px; right: 10px; width: 340px;
+            background: var(--bg-secondary); border: 1px solid var(--glass-border);
+            border-radius: 14px; box-shadow: 0 10px 40px var(--shadow-color);
+            display: none; flex-direction: column; max-height: 70vh; z-index: 160;
+        }
+        .admin-panel.active { display: flex; }
+        .admin-header {
+            padding: 14px 18px; border-bottom: 1px solid var(--border-color);
+            display: flex; align-items: center; justify-content: space-between;
+        }
+        .admin-header h3 { font-size: 15px; color: var(--text-color); font-weight: 700; }
+        .admin-close { background: none; border: none; color: var(--text-secondary); font-size: 22px; cursor: pointer; }
+        .admin-content { padding: 14px 18px; overflow-y: auto; }
+        .admin-section-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); margin: 14px 0 8px; }
+        .admin-section-title:first-child { margin-top: 0; }
+        .admin-user-list { display: flex; flex-direction: column; gap: 8px; }
+        .admin-user-row {
+            display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+            background: var(--bg-tertiary); border-radius: 10px;
+        }
+        .admin-user-name { flex: 1; font-size: 13px; color: var(--text-color); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .admin-action-btn {
+            border: none; border-radius: 8px; padding: 5px 9px; font-size: 12px;
+            cursor: pointer; background: rgba(139,92,246,0.25); color: var(--text-color);
+        }
+        .admin-action-btn:hover { background: rgba(139,92,246,0.4); }
+        .admin-action-btn.danger { background: rgba(239,68,68,0.22); color: #fca5a5; }
+        .admin-webhook-create { display: flex; gap: 8px; }
+        .admin-webhook-create select {
+            flex: 1; background: var(--bg-tertiary); color: var(--text-color);
+            border: 1px solid var(--border-color); border-radius: 8px; padding: 7px;
+        }
+        .admin-webhook-create button {
+            border: none; border-radius: 8px; padding: 7px 10px; cursor: pointer;
+            background: linear-gradient(135deg, #8b5cf6, #7c3aed); color: #fff; font-size: 12px;
+        }
+        .admin-webhook-list { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+        .admin-webhook-item {
+            font-size: 11px; color: var(--text-secondary); background: var(--bg-tertiary);
+            border-radius: 8px; padding: 7px 9px; word-break: break-all; display: flex; gap: 6px; align-items: center;
+        }
+        .admin-webhook-item code { flex: 1; color: #a5f3fc; }
+        .admin-webhook-item button {
+            background: rgba(239,68,68,0.2); border: none; color: #fca5a5;
+            border-radius: 6px; padding: 3px 7px; cursor: pointer; font-size: 11px;
+        }
+        .action-btn.recording { background: #ef4444 !important; color: #fff !important; }
+
     </style>
 </head>
 <body>
@@ -6017,6 +6140,7 @@
                         <div class="dropdown-item" id="userColorsBtn" data-btn="userColorsBtn">🌈 用户颜色</div>
                         <div class="dropdown-item" id="exportBtn" data-btn="exportBtn">📤 导出</div>
                         <div class="dropdown-item" id="backgroundBtn" data-btn="backgroundBtn">🎨 背景</div>
+                        <div class="dropdown-item" id="adminBtn" data-btn="adminBtn" style="display: none;">🛡️ 管理</div>
                     </div>
                 </div>
             </div>
@@ -6048,6 +6172,7 @@
             <div id="roomList"></div>
             <div class="room-create">
                 <input type="text" id="newRoomInput" placeholder="新房间名称">
+                <input type="password" id="newRoomPassword" class="room-password-input" placeholder="房间口令（可选，留空为公开房间）" maxlength="64">
                 <button id="createRoomBtn">创建</button>
             </div>
         </div>
@@ -6328,6 +6453,24 @@
         </div>
 
         <!-- 整合设置面板 -->
+        <!-- 管理员面板 -->
+        <div class="admin-panel" id="adminPanel">
+            <div class="admin-header">
+                <h3>🛡️ 管理面板</h3>
+                <button class="admin-close" id="adminClose">×</button>
+            </div>
+            <div class="admin-content">
+                <div class="admin-section-title">在线用户</div>
+                <div class="admin-user-list" id="adminUserList"></div>
+                <div class="admin-section-title">Webhook 机器人频道</div>
+                <div class="admin-webhook-create">
+                    <select id="webhookRoomSelect"></select>
+                    <button id="createWebhookBtn">生成地址</button>
+                </div>
+                <div class="admin-webhook-list" id="webhookList"></div>
+            </div>
+        </div>
+
         <div class="settings-panel" id="settingsPanel">
             <div class="settings-header">
                 <span>⚙️ 设置</span>
@@ -6416,6 +6559,7 @@
 
         <div class="input-area">
             <button class="action-btn" id="emojiBtn">😀</button>
+            <button class="action-btn" id="voiceBtn" title="按住说话">🎤</button>
             <button class="action-btn" id="imageBtn">🖼️</button>
             <button class="action-btn" id="fileBtn">📎</button>
             <button class="action-btn" id="locationBtn">📍</button>
@@ -6423,6 +6567,13 @@
             <input type="file" id="fileInput" style="display: none;">
             <input type="text" id="messageInput" placeholder="输入消息..." maxlength="500" autocomplete="off">
             <button id="sendBtn">发送</button>
+        </div>
+
+        <div class="voice-recording-bar" id="voiceRecordingBar">
+            <span class="recording-dot"></span>
+            <span id="voiceRecordingTime">00:00</span>
+            <span>松开发送</span>
+            <button id="voiceCancelBtn">取消</button>
         </div>
 
         <!-- 设备管理面板 -->
@@ -6882,6 +7033,9 @@
 
 
     <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.1.1/crypto-js.min.js"></script>
+    <script src="/vendor/marked.js"></script>
+    <script src="/vendor/purify.js"></script>
+    <script src="/vendor/highlight.js"></script>
     <script src="app.js"></script>
 </body>
 </html>

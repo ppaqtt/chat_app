@@ -158,6 +158,18 @@ document.addEventListener('DOMContentLoaded', function() {
     const tagFilterBtn = document.getElementById('tagFilterBtn');
     const tagFilterPanel = document.getElementById('tagFilterPanel');
     const tagFilterOptions = document.getElementById('tagFilterOptions');
+    const adminBtn = document.getElementById('adminBtn');
+    const adminPanel = document.getElementById('adminPanel');
+    const adminClose = document.getElementById('adminClose');
+    const adminUserList = document.getElementById('adminUserList');
+    const webhookRoomSelect = document.getElementById('webhookRoomSelect');
+    const createWebhookBtn = document.getElementById('createWebhookBtn');
+    const webhookList = document.getElementById('webhookList');
+    const newRoomPassword = document.getElementById('newRoomPassword');
+    const voiceBtn = document.getElementById('voiceBtn');
+    const voiceRecordingBar = document.getElementById('voiceRecordingBar');
+    const voiceRecordingTime = document.getElementById('voiceRecordingTime');
+    const voiceCancelBtn = document.getElementById('voiceCancelBtn');
 
     let newAvatarUrl = '';
     let editingMessageId = null;
@@ -211,6 +223,30 @@ document.addEventListener('DOMContentLoaded', function() {
     let currentTagFilter = 'all';
     let profileTargetUser = null;
     let userJoinTimes = {};
+
+    // ===== 持久化 / 管理员 / 语音 / 搜索 状态 =====
+    let isAdmin = false;
+    let adminUsers = new Set();
+    let roomLocks = new Set();
+    let hasMoreHistory = false;
+    let loadingHistory = false;
+    let currentDmPeer = null;
+    let searchRequestSeq = 0;
+    let searchTimer = null;
+    let linkPreviewCache = new Map();
+    let recordingActive = false;
+    let recordingStarting = false;
+    let recordingHeld = false;
+    let recordingCancelled = false;
+    let mediaRecorder = null;
+    let recordingStream = null;
+    let recordingChunks = [];
+    let recordingStart = 0;
+    let recordingTimer = null;
+    let recordingWave = [];
+    let recordingAudioCtx = null;
+    let recordingAnalyser = null;
+    let recordingWaveTimer = null;
 
     const emojis = ['😀', '😃', '😄', '😁', '😅', '😂', '🤣', '😊', '😇', '🙂', '😉', '😌', '😍', '🥰', '😘', '😋', '😛', '🤔', '🤨', '😐', '😑', '😶', '🙄', '😏', '😣', '😥', '😮', '🤐', '😯', '😪', '😫', '😴', '😌', '😛', '😜', '😝', '🤤', '😒', '😓', '😔', '😕', '🙃', '🤑', '😲', '☹️', '🙁', '😖', '😞', '😟', '😤', '😢', '😭', '😦', '😧', '😨', '😩', '🤯', '😬', '😰', '😱', '👍', '👎', '👏', '🙌'];
 
@@ -577,7 +613,9 @@ document.addEventListener('DOMContentLoaded', function() {
             });
             const data = await response.json();
 
-            if (data.url) {
+            if (!response.ok) {
+                alert(data.error || '图片上传失败');
+            } else if (data.url) {
                 sendImageMessage(data.url);
             }
         } catch (error) {
@@ -604,7 +642,6 @@ document.addEventListener('DOMContentLoaded', function() {
         }
 
         if (isPrivateMode && privateTarget) {
-            messageData.type = 'privateMessage';
             messageData.toUser = privateTarget;
             messageData.content = '[图片]';
         }
@@ -624,11 +661,14 @@ document.addEventListener('DOMContentLoaded', function() {
     createRoomBtn.addEventListener('click', () => {
         const roomName = newRoomInput.value.trim();
         if (roomName) {
+            const password = newRoomPassword ? newRoomPassword.value : '';
             ws.send(JSON.stringify({
                 type: 'createRoom',
-                roomName: roomName
+                roomName: roomName,
+                password: password
             }));
             newRoomInput.value = '';
+            if (newRoomPassword) newRoomPassword.value = '';
         }
     });
 
@@ -724,16 +764,12 @@ document.addEventListener('DOMContentLoaded', function() {
     groupChatBtn.addEventListener('click', () => {
         isPrivateMode = false;
         privateTarget = null;
+        currentDmPeer = null;
         groupChatBtn.classList.add('active');
         privateChatBtn.classList.remove('active');
         privateChatPanel.classList.remove('active');
         messageInput.placeholder = '在 ' + currentRoom + ' 发消息...';
-        messagesArea.innerHTML = '';
-        allMessages.forEach(msg => {
-            if (!msg.isPrivate || msg.toUser === currentUsername || msg.username === currentUsername) {
-                addMessage(msg);
-            }
-        });
+        refreshMessages();
     });
 
     privateChatBtn.addEventListener('click', () => {
@@ -800,6 +836,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 currentUsername = data.username;
                 currentAvatar = data.avatar;
                 currentRoom = data.room || '大厅';
+                isAdmin = !!data.isAdmin;
+                adminUsers = new Set(data.adminUsers || []);
+                roomLocks = new Set(data.lockedRooms || []);
+                hasMoreHistory = !!data.hasMore;
+                updateAdminUI();
                 userJoinTimes[currentUsername] = formatTime(new Date());
                 if (data.rooms) {
                     updateRoomList(data.rooms);
@@ -869,6 +910,14 @@ document.addEventListener('DOMContentLoaded', function() {
                 addMessage(data);
                 scrollToBottom();
                 break;
+            case 'voiceMessage':
+                allMessages.push(data);
+                addMessage(data);
+                scrollToBottom();
+                if (data.username !== currentUsername) {
+                    playSound(currentSoundType);
+                }
+                break;
             case 'system':
                 addSystemMessage(data.message);
                 if (data.users) {
@@ -892,10 +941,18 @@ document.addEventListener('DOMContentLoaded', function() {
                 updateMessageReadStatus(data.messageId, data.reader);
                 break;
             case 'roomCreated':
+                if (data.locked) {
+                    roomLocks.add(data.room);
+                }
                 addRoomToList(data.room);
                 break;
             case 'joinedRoom':
                 currentRoom = data.room;
+                isPrivateMode = false;
+                privateTarget = null;
+                currentDmPeer = null;
+                roomLocks = new Set(data.lockedRooms || []);
+                hasMoreHistory = !!data.hasMore;
                 messageInput.placeholder = '在 ' + currentRoom + ' 发消息...';
                 messagesArea.innerHTML = '';
                 allMessages = [];
@@ -925,6 +982,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     votes = [];
                 }
                 updateRoomList(Object.keys(rooms));
+                if (data.rooms) {
+                    updateRoomList(data.rooms);
+                }
                 scrollToBottom();
                 break;
             case 'reactionAdded':
@@ -971,7 +1031,71 @@ document.addEventListener('DOMContentLoaded', function() {
             case 'updateVote':
                 handleVote(data);
                 break;
+            case 'historyPage':
+                handleHistoryPage(data);
+                break;
+            case 'dmHistory':
+                handleDmHistory(data);
+                break;
+            case 'historyAround':
+                handleHistoryAround(data);
+                break;
+            case 'searchResults':
+                handleServerSearchResults(data);
+                break;
+            case 'messageDeleted':
+                handleMessageDeleted(data.messageId);
+                break;
+            case 'adminUsers':
+                adminUsers = new Set(data.adminUsers || []);
+                updateAdminUI();
+                break;
+            case 'muteState':
+                if (data.until) {
+                    addSystemMessage(data.message || '你已被禁言');
+                }
+                break;
+            case 'kicked':
+                alert(data.reason || '你已被移出聊天室');
+                if (ws) {
+                    ws.onclose = null;
+                    ws.close();
+                }
+                location.reload();
+                break;
+            case 'adminResult':
+                if (data.ok === false) {
+                    alert(data.message || '操作失败');
+                }
+                break;
+            case 'webhookCreated':
+                showWebhookCreated(data);
+                break;
+            case 'webhooks':
+                renderWebhookList(data.webhooks || []);
+                break;
+            case 'joinRoomFailed':
+                handleJoinRoomFailed(data);
+                break;
+            case 'error':
+                if (data.message) addSystemMessage('⚠️ ' + data.message);
+                break;
         }
+    }
+
+    function handleJoinRoomFailed(data) {
+        if (data.needsPassword && data.room) {
+            const password = prompt('房间「' + data.room + '」需要口令，请输入：');
+            if (password === null) return;
+            ws.send(JSON.stringify({
+                type: 'joinRoom',
+                room: data.room,
+                password: password
+            }));
+            roomLocks.add(data.room);
+            return;
+        }
+        alert(data.message || '无法加入房间');
     }
 
     function handlePinMessage(data) {
@@ -1534,12 +1658,30 @@ document.addEventListener('DOMContentLoaded', function() {
         Object.keys(rooms).forEach(room => {
             const roomItem = document.createElement('div');
             roomItem.className = 'room-item ' + (room === currentRoom ? 'active' : '');
-            roomItem.innerHTML = '<span>' + room + '</span>';
+
+            const nameSpan = document.createElement('span');
+            nameSpan.textContent = room;
+            roomItem.appendChild(nameSpan);
+
+            if (roomLocks.has(room)) {
+                const lockSpan = document.createElement('span');
+                lockSpan.className = 'room-lock';
+                lockSpan.textContent = '🔒';
+                roomItem.appendChild(lockSpan);
+            }
+
             roomItem.onclick = () => {
                 if (room !== currentRoom) {
+                    let password = '';
+                    if (roomLocks.has(room)) {
+                        const input = prompt('房间「' + room + '」需要口令，请输入：');
+                        if (input === null) return;
+                        password = input;
+                    }
                     ws.send(JSON.stringify({
                         type: 'joinRoom',
-                        room: room
+                        room: room,
+                        password: password
                     }));
                     roomPanel.classList.remove('active');
                 }
@@ -1657,16 +1799,22 @@ document.addEventListener('DOMContentLoaded', function() {
 
             privateChatUsers.appendChild(userDiv);
         });
+
+        if (isAdmin) {
+            renderAdminUserList();
+        }
     }
 
     function selectPrivateChat(username) {
         privateTarget = username;
+        currentDmPeer = username;
+        isPrivateMode = true;
         privateChatPanel.classList.remove('active');
         messageInput.placeholder = '私聊 ' + username + '...';
         messagesArea.innerHTML = '';
 
         const privateMessages = allMessages.filter(msg =>
-            (msg.type === 'privateMessage') &&
+            msg.isPrivate &&
             ((msg.toUser === username && msg.username === currentUsername) ||
              (msg.toUser === currentUsername && msg.username === username))
         );
@@ -1674,6 +1822,14 @@ document.addEventListener('DOMContentLoaded', function() {
         privateMessages.forEach(msg => {
             addMessage(msg);
         });
+        scrollToBottom();
+
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+                type: 'loadDmHistory',
+                peer: username
+            }));
+        }
     }
 
     function sendMessage() {
@@ -1899,6 +2055,16 @@ document.addEventListener('DOMContentLoaded', function() {
                     if (data.url) {
                         sendFileMessage(data.url, file.name, file.size);
                     }
+                    filePreview.classList.remove('active');
+                    pendingFile = null;
+                    fileInput.value = '';
+                } else {
+                    let message = '文件上传失败';
+                    try {
+                        const errorData = JSON.parse(xhr.responseText);
+                        if (errorData && errorData.error) message = errorData.error;
+                    } catch (e) {}
+                    alert(message);
                     filePreview.classList.remove('active');
                     pendingFile = null;
                     fileInput.value = '';
@@ -2500,6 +2666,7 @@ document.addEventListener('DOMContentLoaded', function() {
         tagFilterPanel.classList.remove('active');
         tagSelector.classList.remove('active');
         userProfileCard.classList.remove('active');
+        if (adminPanel) adminPanel.classList.remove('active');
     }
 
     function toggleShortcutsHint() {
@@ -2584,7 +2751,10 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     }
 
-    function refreshMessagesWithDateDividers() {
+    function refreshMessagesWithDateDividers(options) {
+        const opts = options || {};
+        const previousHeight = messagesArea.scrollHeight;
+        const previousTop = messagesArea.scrollTop;
         messagesArea.innerHTML = '';
         let lastDate = null;
 
@@ -2593,7 +2763,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 if (!msg.isPrivate || (msg.toUser !== privateTarget && msg.username !== privateTarget)) {
                     return;
                 }
-            } else if (msg.isPrivate && msg.toUser !== currentUsername && msg.username !== currentUsername) {
+            } else if (msg.isPrivate) {
                 return;
             }
 
@@ -2612,7 +2782,12 @@ document.addEventListener('DOMContentLoaded', function() {
             addMessage(msg);
         });
 
-        scrollToBottom();
+        if (opts.preserveScroll) {
+            const delta = messagesArea.scrollHeight - previousHeight;
+            messagesArea.scrollTop = previousTop + delta;
+        } else {
+            scrollToBottom();
+        }
     }
 
     function loadExtraFeaturesFromStorage() {
@@ -2986,45 +3161,91 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function performSearch() {
-        const keyword = searchInput.value.toLowerCase().trim();
+        const keyword = searchInput.value.trim();
         const filterUser = searchFilterUser.value;
         const filterStarred = searchFilterStarred.checked;
-        
-        searchResults.innerHTML = '';
-        
-        let filtered = allMessages;
-        
-        if (keyword) {
-            filtered = filtered.filter(msg => 
-                (msg.content && msg.content.toLowerCase().includes(keyword)) ||
-                msg.username.toLowerCase().includes(keyword)
-            );
+
+        if (searchTimer) {
+            clearTimeout(searchTimer);
         }
-        
-        if (filterUser) {
-            filtered = filtered.filter(msg => msg.username === filterUser);
+
+        if (!keyword && !filterUser && !filterStarred) {
+            searchResults.innerHTML = '';
+            return;
         }
-        
+
+        // 收藏筛选依赖本地存储，只能本地过滤
         if (filterStarred) {
-            filtered = filtered.filter(msg => starredMessages.includes(msg.id));
+            renderSearchResults(allMessages.filter(msg => {
+                const matchKeyword = !keyword || (msg.content || '').toLowerCase().includes(keyword.toLowerCase());
+                const matchUser = !filterUser || msg.username === filterUser;
+                return matchKeyword && matchUser && starredMessages.includes(msg.id);
+            }), true);
+            return;
         }
-        
-        if (filtered.length === 0) {
+
+        searchResults.innerHTML = '<div style="padding: 16px; text-align: center; color: var(--text-secondary);">搜索中...</div>';
+        const seq = ++searchRequestSeq;
+        searchTimer = setTimeout(() => {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({
+                type: 'searchMessages',
+                query: keyword,
+                user: filterUser,
+                scope: isPrivateMode && privateTarget ? 'dm' : 'room',
+                peer: privateTarget || undefined
+            }));
+            searchResults.dataset.seq = String(seq);
+        }, 250);
+    }
+
+    function handleServerSearchResults(data) {
+        if (String(searchRequestSeq) !== searchResults.dataset.seq) {
+            return;
+        }
+        renderSearchResults(data.messages || [], false);
+    }
+
+    function renderSearchResults(messages, localOnly) {
+        searchResults.innerHTML = '';
+
+        if (messages.length === 0) {
             searchResults.innerHTML = '<div style="padding: 20px; text-align: center; color: var(--text-secondary);">无搜索结果</div>';
             return;
         }
-        
-        filtered.slice(0, 50).forEach(msg => {
+
+        messages.slice().sort((a, b) => Number(b.id) - Number(a.id)).slice(0, 50).forEach(msg => {
             const item = document.createElement('div');
             item.className = 'search-result-item';
-            const content = msg.content || (msg.fileName ? '[文件] ' + msg.fileName : '[图片]');
-            item.innerHTML = '<div class="search-result-author">' + msg.username + '</div><div class="search-result-content">' + content + '</div>';
+
+            const author = document.createElement('div');
+            author.className = 'search-result-author';
+            author.textContent = msg.username + ' · ' + (msg.timestamp || '');
+
+            const content = document.createElement('div');
+            content.className = 'search-result-content';
+            content.textContent = msg.content || (msg.fileName ? '[文件] ' + msg.fileName : '[图片]');
+
+            item.appendChild(author);
+            item.appendChild(content);
             item.onclick = () => {
-                scrollToMessage(msg.id);
+                jumpToMessage(msg.id);
                 toggleSearch();
             };
             searchResults.appendChild(item);
         });
+    }
+
+    function jumpToMessage(messageId) {
+        const msgElement = messagesArea.querySelector('[data-message-id="' + messageId + '"]');
+        if (msgElement) {
+            scrollToMessage(messageId);
+            return;
+        }
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            loadingHistory = true;
+            ws.send(JSON.stringify({ type: 'loadAround', messageId: messageId }));
+        }
     }
 
     function exportChatHistory() {
@@ -3737,7 +3958,7 @@ document.addEventListener('DOMContentLoaded', function() {
         announcementText.textContent = announcement.content;
 
         announcementActions.innerHTML = '';
-        if (announcement.author === currentUsername) {
+        if (announcement.author === currentUsername || isAdmin) {
             const editBtn = document.createElement('button');
             editBtn.className = 'announcement-edit';
             editBtn.textContent = '编辑';
@@ -3764,7 +3985,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     function editAnnouncement(id) {
         const announcement = announcements.find(a => a.id === id);
-        if (!announcement || announcement.author !== currentUsername) return;
+        if (!announcement || (announcement.author !== currentUsername && !isAdmin)) return;
 
         const newContent = prompt('编辑公告', announcement.content);
         if (newContent && newContent.trim()) {
@@ -3806,7 +4027,7 @@ document.addEventListener('DOMContentLoaded', function() {
                     <span class="announcement-item-time">${announcement.time || ''}</span>
                 </div>
                 <div class="announcement-item-content">${announcement.content}</div>
-                ${announcement.author === currentUsername ? `
+                ${(announcement.author === currentUsername || isAdmin) ? `
                     <div class="announcement-item-actions">
                         <button class="announcement-item-btn" onclick="editAnnouncement('${announcement.id}')">编辑</button>
                         <button class="announcement-item-btn delete" onclick="deleteAnnouncement('${announcement.id}')">删除</button>
@@ -6166,6 +6387,977 @@ document.addEventListener('DOMContentLoaded', function() {
                 localStorage.setItem('autoBackup', JSON.stringify(backup));
             }, 5 * 60 * 1000);
         }
+    }
+
+    // ========== 历史分页 / DM 补拉 / 搜索定位 ==========
+    function mergeHistoryMessages(incoming) {
+        const known = new Set(allMessages.map(m => String(m.id)));
+        let added = 0;
+        (incoming || []).forEach(msg => {
+            const id = String(msg.id);
+            if (!known.has(id)) {
+                known.add(id);
+                allMessages.push(msg);
+                added += 1;
+            }
+        });
+        allMessages.sort((a, b) => Number(a.id) - Number(b.id));
+        return added;
+    }
+
+    function loadOlderMessages() {
+        if (loadingHistory || !hasMoreHistory || isPrivateMode) return;
+        const firstGroupMessage = allMessages.find(m => !m.isPrivate);
+        if (!firstGroupMessage) return;
+        loadingHistory = true;
+        showHistoryLoader('加载更多历史消息...');
+        ws.send(JSON.stringify({
+            type: 'loadHistory',
+            beforeId: firstGroupMessage.id
+        }));
+    }
+
+    function showHistoryLoader(text) {
+        removeHistoryLoader();
+        const loader = document.createElement('div');
+        loader.id = 'historyLoader';
+        loader.className = 'history-loader';
+        loader.textContent = text;
+        messagesArea.insertBefore(loader, messagesArea.firstChild);
+    }
+
+    function removeHistoryLoader() {
+        const loader = document.getElementById('historyLoader');
+        if (loader) loader.remove();
+    }
+
+    function handleHistoryPage(data) {
+        if (data.room && data.room !== currentRoom) {
+            loadingHistory = false;
+            return;
+        }
+        loadingHistory = false;
+        removeHistoryLoader();
+        mergeHistoryMessages(data.messages);
+        hasMoreHistory = !!data.hasMore;
+        refreshMessagesWithDateDividers({ preserveScroll: true });
+    }
+
+    function handleDmHistory(data) {
+        if (!privateTarget || data.peer !== privateTarget) return;
+        if (mergeHistoryMessages(data.messages)) {
+            refreshMessagesWithDateDividers();
+        }
+    }
+
+    function handleHistoryAround(data) {
+        loadingHistory = false;
+        if (data.scope === 'dm') {
+            if (!privateTarget || data.peer !== privateTarget) return;
+        } else if (isPrivateMode) {
+            return;
+        }
+        if (mergeHistoryMessages(data.messages)) {
+            refreshMessagesWithDateDividers();
+        }
+        setTimeout(() => scrollToMessage(data.targetId), 60);
+    }
+
+    messagesArea.addEventListener('scroll', () => {
+        if (messagesArea.scrollTop < 48) {
+            loadOlderMessages();
+        }
+    });
+
+    function handleMessageDeleted(messageId) {
+        allMessages = allMessages.filter(m => String(m.id) !== String(messageId));
+        delete pinnedMessages[String(messageId)];
+        const el = messagesArea.querySelector('[data-message-id="' + messageId + '"]');
+        if (el) el.remove();
+        updatePinnedMessagesBar();
+    }
+
+    // ========== Markdown / 代码高亮 / 链接预览 ==========
+    function escapeHtml(text) {
+        return String(text == null ? '' : text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function renderMarkdown(text) {
+        const source = String(text || '');
+        if (window.marked && window.DOMPurify) {
+            try {
+                const renderer = new marked.Renderer();
+                renderer.code = function (code, infostring) {
+                    const isToken = code && typeof code === 'object';
+                    const raw = isToken ? code.text : code;
+                    const lang = isToken ? code.lang : infostring;
+                    let highlighted;
+                    try {
+                        if (window.hljs && lang && hljs.getLanguage(lang)) {
+                            highlighted = hljs.highlight(raw, { language: lang }).value;
+                        } else if (window.hljs) {
+                            highlighted = hljs.highlightAuto(raw).value;
+                        } else {
+                            highlighted = escapeHtml(raw);
+                        }
+                    } catch (e) {
+                        highlighted = escapeHtml(raw);
+                    }
+                    return '<pre><code class="hljs language-' + escapeHtml(lang || 'text') + '">' + highlighted + '</code></pre>';
+                };
+                const html = marked.parse(source, { breaks: true, gfm: true, renderer: renderer });
+                return DOMPurify.sanitize(html, { ADD_ATTR: ['target', 'rel'] });
+            } catch (e) {
+                console.warn('Markdown 渲染失败', e);
+            }
+        }
+        return escapeHtml(source).replace(/\n/g, '<br>');
+    }
+
+    function highlightMentions(root) {
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const nodes = [];
+        while (walker.nextNode()) nodes.push(walker.currentNode);
+        nodes.forEach(node => {
+            const parent = node.parentElement;
+            if (!parent || ['CODE', 'PRE', 'A', 'SCRIPT', 'STYLE'].includes(parent.tagName)) return;
+            const text = node.nodeValue || '';
+            const regex = /@([\u4e00-\u9fa5a-zA-Z0-9_]+)/g;
+            if (!regex.test(text)) return;
+            regex.lastIndex = 0;
+            const frag = document.createDocumentFragment();
+            let last = 0;
+            let match;
+            while ((match = regex.exec(text))) {
+                if (match.index > last) frag.appendChild(document.createTextNode(text.slice(last, match.index)));
+                const span = document.createElement('span');
+                span.className = 'mention-highlight';
+                span.textContent = match[0];
+                frag.appendChild(span);
+                last = match.index + match[0].length;
+            }
+            if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+            parent.replaceChild(frag, node);
+        });
+    }
+
+    function extractFirstUrl(text) {
+        const match = /(https?:\/\/[^\s<>"']+)/i.exec(text || '');
+        if (!match) return '';
+        return match[1].replace(/[.,;!?)\]]+$/g, '');
+    }
+
+    function attachLinkPreview(container, text) {
+        const url = extractFirstUrl(text);
+        if (!url) return;
+        if (linkPreviewCache.has(url)) {
+            const cached = linkPreviewCache.get(url);
+            if (cached) renderLinkPreview(container, cached);
+            return;
+        }
+        linkPreviewCache.set(url, null);
+        fetch('/api/link-preview?url=' + encodeURIComponent(url))
+            .then(res => res.ok ? res.json() : null)
+            .then(data => {
+                if (!data || !data.title) {
+                    linkPreviewCache.set(url, false);
+                    return;
+                }
+                linkPreviewCache.set(url, data);
+                if (container.isConnected) renderLinkPreview(container, data);
+            })
+            .catch(() => linkPreviewCache.set(url, false));
+    }
+
+    function renderLinkPreview(container, data) {
+        if (!data || container.querySelector('.link-preview-card')) return;
+        const card = document.createElement('a');
+        card.className = 'link-preview-card';
+        card.href = data.url;
+        card.target = '_blank';
+        card.rel = 'noopener noreferrer';
+
+        if (data.image) {
+            const img = document.createElement('img');
+            img.src = data.image;
+            img.loading = 'lazy';
+            img.referrerPolicy = 'no-referrer';
+            img.onerror = () => img.remove();
+            card.appendChild(img);
+        }
+
+        const body = document.createElement('div');
+        body.className = 'link-preview-body';
+
+        const site = document.createElement('div');
+        site.className = 'link-preview-site';
+        try { site.textContent = data.site || new URL(data.url).hostname; } catch (e) { site.textContent = data.site || ''; }
+
+        const title = document.createElement('div');
+        title.className = 'link-preview-title';
+        title.textContent = data.title || data.url;
+
+        body.appendChild(site);
+        body.appendChild(title);
+
+        if (data.description) {
+            const desc = document.createElement('div');
+            desc.className = 'link-preview-desc';
+            desc.textContent = data.description;
+            body.appendChild(desc);
+        }
+
+        card.appendChild(body);
+        container.appendChild(card);
+    }
+
+    // ========== 语音消息 ==========
+    const VOICE_MIME_CANDIDATES = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/ogg;codecs=opus',
+        'audio/mp4'
+    ];
+
+    function pickVoiceMime() {
+        if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+        return VOICE_MIME_CANDIDATES.find(mime => MediaRecorder.isTypeSupported(mime)) || '';
+    }
+
+    function voiceExtension(mime) {
+        if (mime.includes('mp4')) return 'm4a';
+        if (mime.includes('ogg')) return 'ogg';
+        return 'webm';
+    }
+
+    function formatDuration(seconds) {
+        const value = Math.max(0, Number(seconds) || 0);
+        const total = Math.round(value);
+        const mm = String(Math.floor(total / 60)).padStart(2, '0');
+        const ss = String(total % 60).padStart(2, '0');
+        return mm + ':' + ss;
+    }
+
+    function updateRecordingTime() {
+        const elapsed = (Date.now() - recordingStart) / 1000;
+        voiceRecordingTime.textContent = formatDuration(elapsed);
+    }
+
+    function setupWaveSampling() {
+        try {
+            recordingAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (recordingAudioCtx.state === 'suspended') recordingAudioCtx.resume();
+            const source = recordingAudioCtx.createMediaStreamSource(recordingStream);
+            recordingAnalyser = recordingAudioCtx.createAnalyser();
+            recordingAnalyser.fftSize = 512;
+            source.connect(recordingAnalyser);
+            const buffer = new Uint8Array(recordingAnalyser.fftSize);
+            recordingWaveTimer = setInterval(() => {
+                recordingAnalyser.getByteTimeDomainData(buffer);
+                let sum = 0;
+                for (let i = 0; i < buffer.length; i++) {
+                    const v = (buffer[i] - 128) / 128;
+                    sum += v * v;
+                }
+                const rms = Math.sqrt(sum / buffer.length);
+                recordingWave.push(Math.min(100, Math.round(rms * 320)));
+                if (recordingWave.length > 60) recordingWave.shift();
+            }, 120);
+        } catch (e) {
+            console.warn('波形采样不可用', e);
+        }
+    }
+
+    async function startVoiceRecording(event) {
+        if (recordingActive || recordingStarting) return;
+        if (event) event.preventDefault();
+        if (!navigator.mediaDevices || !window.MediaRecorder) {
+            alert('当前浏览器不支持语音录制');
+            return;
+        }
+        recordingStarting = true;
+        let stream;
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (e) {
+            recordingStarting = false;
+            if (recordingHeld) alert('无法获取麦克风权限');
+            return;
+        }
+        // 用户在授权弹窗期间已松手，直接放弃本次录音
+        if (!recordingHeld) {
+            stream.getTracks().forEach(track => track.stop());
+            recordingStarting = false;
+            return;
+        }
+        recordingStream = stream;
+        recordingStarting = false;
+
+        recordingActive = true;
+        recordingCancelled = false;
+        recordingChunks = [];
+        recordingWave = [];
+        recordingStart = Date.now();
+
+        const mime = pickVoiceMime();
+        try {
+            mediaRecorder = mime ? new MediaRecorder(recordingStream, { mimeType: mime }) : new MediaRecorder(recordingStream);
+        } catch (e) {
+            mediaRecorder = new MediaRecorder(recordingStream);
+        }
+        mediaRecorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) recordingChunks.push(e.data);
+        };
+        mediaRecorder.start();
+
+        voiceBtn.classList.add('recording');
+        voiceRecordingBar.classList.add('active');
+        updateRecordingTime();
+        recordingTimer = setInterval(updateRecordingTime, 200);
+        setupWaveSampling();
+    }
+
+    function stopVoiceRecording(cancel) {
+        if (!recordingActive) return;
+        recordingActive = false;
+        if (cancel) recordingCancelled = true;
+
+        const duration = (Date.now() - recordingStart) / 1000;
+        const wave = recordingWave.slice();
+        const recorder = mediaRecorder;
+
+        clearInterval(recordingTimer);
+        clearInterval(recordingWaveTimer);
+        recordingTimer = null;
+        recordingWaveTimer = null;
+        voiceBtn.classList.remove('recording');
+        voiceRecordingBar.classList.remove('active');
+        if (recordingAudioCtx) {
+            try { recordingAudioCtx.close(); } catch (e) {}
+            recordingAudioCtx = null;
+        }
+        recordingAnalyser = null;
+        if (recordingStream) {
+            recordingStream.getTracks().forEach(track => track.stop());
+            recordingStream = null;
+        }
+
+        const finalize = () => {
+            const chunks = recordingChunks.slice();
+            const cancelled = recordingCancelled;
+            recordingChunks = [];
+            recordingWave = [];
+            mediaRecorder = null;
+            if (cancelled || duration < 0.6 || chunks.length === 0) return;
+            const blob = new Blob(chunks, { type: chunks[0].type || 'audio/webm' });
+            uploadVoiceBlob(blob, duration, wave);
+        };
+
+        if (recorder && recorder.state !== 'inactive') {
+            recorder.onstop = finalize;
+            try { recorder.stop(); } catch (e) { finalize(); }
+        } else {
+            finalize();
+        }
+    }
+
+    function normalizeWave(wave) {
+        const max = Math.max(1, ...wave);
+        const source = wave.length ? wave : [20, 35, 25, 40, 30, 22, 30];
+        return source.slice(-40).map(v => Math.max(8, Math.round((v / max) * 100)));
+    }
+
+    async function uploadVoiceBlob(blob, duration, wave) {
+        const mime = blob.type || 'audio/webm';
+        const file = new File([blob], 'voice-' + Date.now() + '.' + voiceExtension(mime), { type: mime });
+        const formData = new FormData();
+        formData.append('file', file);
+
+        try {
+            const response = await fetch('/api/upload', { method: 'POST', body: formData });
+            const data = await response.json();
+            if (!response.ok || !data.url) {
+                throw new Error(data.error || '语音上传失败');
+            }
+            const payload = {
+                type: 'voiceMessage',
+                audioUrl: data.url,
+                fileSize: blob.size,
+                duration: Math.round(duration * 10) / 10,
+                waveform: normalizeWave(wave)
+            };
+            if (isPrivateMode && privateTarget) payload.toUser = privateTarget;
+            if (replyingTo) {
+                payload.replyTo = replyingTo;
+                clearReply();
+            }
+            ws.send(JSON.stringify(payload));
+        } catch (error) {
+            alert(error.message || '语音发送失败');
+        }
+    }
+
+    voiceBtn.addEventListener('pointerdown', (event) => {
+        if (event.button != null && event.button !== 0) return;
+        recordingHeld = true;
+        if (voiceBtn.setPointerCapture) {
+            try { voiceBtn.setPointerCapture(event.pointerId); } catch (e) {}
+        }
+        startVoiceRecording(event);
+    });
+    voiceBtn.addEventListener('pointerup', (event) => {
+        event.preventDefault();
+        recordingHeld = false;
+        stopVoiceRecording(false);
+    });
+    voiceBtn.addEventListener('pointercancel', () => {
+        recordingHeld = false;
+        stopVoiceRecording(true);
+    });
+    voiceCancelBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        recordingHeld = false;
+        stopVoiceRecording(true);
+    });
+
+    // ========== 管理员面板 / Webhook ==========
+    let webhookEntries = [];
+
+    function updateAdminUI() {
+        if (adminBtn) adminBtn.style.display = isAdmin ? '' : 'none';
+        if (!isAdmin && adminPanel) adminPanel.classList.remove('active');
+        renderAdminUserList();
+        fillWebhookRoomOptions();
+    }
+
+    function renderAdminUserList() {
+        if (!adminUserList) return;
+        adminUserList.innerHTML = '';
+        const list = (onlineUsers || []).filter(u => u && u.username && u.username !== currentUsername);
+        if (list.length === 0) {
+            adminUserList.innerHTML = '<div style="color: var(--text-secondary); font-size: 12px;">暂无其他在线用户</div>';
+            return;
+        }
+        list.forEach(user => {
+            const row = document.createElement('div');
+            row.className = 'admin-user-row';
+
+            const name = document.createElement('div');
+            name.className = 'admin-user-name';
+            name.textContent = user.username;
+            if (adminUsers.has(user.username)) name.textContent += ' 🛡️';
+
+            const muteBtn = document.createElement('button');
+            muteBtn.className = 'admin-action-btn';
+            muteBtn.textContent = '禁言';
+            muteBtn.onclick = () => {
+                const input = prompt('禁言 ' + user.username + ' 多少分钟？（0 表示永久）', '10');
+                if (input === null) return;
+                const minutes = Number(input);
+                if (!Number.isFinite(minutes) || minutes < 0) {
+                    alert('请输入有效分钟数');
+                    return;
+                }
+                ws.send(JSON.stringify({
+                    type: 'adminAction',
+                    action: 'mute',
+                    target: user.username,
+                    minutes,
+                    room: currentRoom
+                }));
+            };
+
+            const unmuteBtn = document.createElement('button');
+            unmuteBtn.className = 'admin-action-btn';
+            unmuteBtn.textContent = '解禁';
+            unmuteBtn.onclick = () => {
+                ws.send(JSON.stringify({
+                    type: 'adminAction',
+                    action: 'unmute',
+                    target: user.username
+                }));
+            };
+
+            const kickBtn = document.createElement('button');
+            kickBtn.className = 'admin-action-btn danger';
+            kickBtn.textContent = '踢出';
+            kickBtn.onclick = () => {
+                if (!confirm('确定将 ' + user.username + ' 移出聊天室？')) return;
+                ws.send(JSON.stringify({
+                    type: 'adminAction',
+                    action: 'kick',
+                    target: user.username
+                }));
+            };
+
+            row.appendChild(name);
+            row.appendChild(muteBtn);
+            row.appendChild(unmuteBtn);
+            row.appendChild(kickBtn);
+            adminUserList.appendChild(row);
+        });
+    }
+
+    function fillWebhookRoomOptions() {
+        if (!webhookRoomSelect) return;
+        const currentValue = webhookRoomSelect.value;
+        webhookRoomSelect.innerHTML = '';
+        Object.keys(rooms).forEach(room => {
+            const option = document.createElement('option');
+            option.value = room;
+            option.textContent = room;
+            webhookRoomSelect.appendChild(option);
+        });
+        if (currentValue && rooms[currentValue]) {
+            webhookRoomSelect.value = currentValue;
+        } else if (rooms[currentRoom]) {
+            webhookRoomSelect.value = currentRoom;
+        }
+    }
+
+    function fullWebhookUrl(path) {
+        return window.location.origin + path;
+    }
+
+    function renderWebhookList(items) {
+        webhookEntries = items || [];
+        if (!webhookList) return;
+        webhookList.innerHTML = '';
+        if (webhookEntries.length === 0) {
+            webhookList.innerHTML = '<div style="color: var(--text-secondary); font-size: 12px;">还没有 Webhook，生成一个即可把外部告警推送到频道。</div>';
+            return;
+        }
+        webhookEntries.forEach(hook => {
+            const item = document.createElement('div');
+            item.className = 'admin-webhook-item';
+
+            const code = document.createElement('code');
+            code.textContent = '#' + hook.room + ' · ' + fullWebhookUrl(hook.path);
+
+            const copyBtn = document.createElement('button');
+            copyBtn.textContent = '复制';
+            copyBtn.onclick = () => {
+                const text = fullWebhookUrl(hook.path);
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(text).then(() => {
+                        copyBtn.textContent = '已复制';
+                        setTimeout(() => { copyBtn.textContent = '复制'; }, 1200);
+                    }).catch(() => prompt('复制该地址：', text));
+                } else {
+                    prompt('复制该地址：', text);
+                }
+            };
+
+            const revokeBtn = document.createElement('button');
+            revokeBtn.textContent = '删除';
+            revokeBtn.onclick = () => {
+                if (!confirm('确定删除该 Webhook？')) return;
+                ws.send(JSON.stringify({
+                    type: 'adminAction',
+                    action: 'revokeWebhook',
+                    token: hook.token
+                }));
+                webhookEntries = webhookEntries.filter(h => h.token !== hook.token);
+                renderWebhookList(webhookEntries);
+            };
+
+            item.appendChild(code);
+            item.appendChild(copyBtn);
+            item.appendChild(revokeBtn);
+            webhookList.appendChild(item);
+        });
+    }
+
+    function showWebhookCreated(data) {
+        const entry = {
+            token: data.token,
+            room: data.room,
+            path: data.path
+        };
+        webhookEntries = webhookEntries.filter(h => h.token !== entry.token);
+        webhookEntries.unshift(entry);
+        renderWebhookList(webhookEntries);
+    }
+
+    if (adminBtn) {
+        adminBtn.addEventListener('click', () => {
+            if (!isAdmin) return;
+            moreDropdown.classList.remove('active');
+            const willOpen = !adminPanel.classList.contains('active');
+            adminPanel.classList.toggle('active');
+            if (willOpen) {
+                renderAdminUserList();
+                fillWebhookRoomOptions();
+                ws.send(JSON.stringify({ type: 'adminAction', action: 'listWebhooks' }));
+            }
+        });
+    }
+
+    if (adminClose) {
+        adminClose.addEventListener('click', () => adminPanel.classList.remove('active'));
+    }
+
+    if (createWebhookBtn) {
+        createWebhookBtn.addEventListener('click', () => {
+            const room = webhookRoomSelect.value || currentRoom;
+            ws.send(JSON.stringify({
+                type: 'adminAction',
+                action: 'createWebhook',
+                room: room
+            }));
+        });
+    }
+
+    // ========== 最终消息渲染（覆盖旧实现） ==========
+    addMessage = function (msg) {
+        if (isPrivateMode && privateTarget) {
+            const belongsToPeer = msg.isPrivate && (
+                msg.toUser === privateTarget ||
+                msg.username === privateTarget ||
+                (msg.username === currentUsername && msg.toUser === privateTarget)
+            );
+            if (!belongsToPeer) return;
+        } else if (msg.isPrivate) {
+            return;
+        }
+
+        if (blockedUsers.includes(msg.username)) return;
+        if (msg.id != null && messagesArea.querySelector('[data-message-id="' + msg.id + '"]')) return;
+
+        const messageDiv = document.createElement('div');
+        let messageClass = msg.username === currentUsername ? 'own' : 'other';
+        if (msg.type === 'system') messageClass = 'system';
+        if (msg.isEncrypted) messageClass += ' encrypted';
+        messageDiv.className = 'message ' + messageClass;
+        messageDiv.dataset.messageId = msg.id;
+
+        const avatarDiv = document.createElement('div');
+        avatarDiv.className = 'message-avatar';
+        if (msg.avatar && !String(msg.avatar).startsWith('#')) {
+            const img = document.createElement('img');
+            img.src = msg.avatar;
+            img.alt = msg.username;
+            avatarDiv.appendChild(img);
+        } else {
+            avatarDiv.style.backgroundColor = msg.avatar || generateAvatarColor(msg.username);
+            avatarDiv.textContent = (msg.username.charAt(0) || '?').toUpperCase();
+        }
+
+        const bubbleDiv = document.createElement('div');
+        bubbleDiv.className = 'message-bubble';
+
+        if (msg.replyTo) {
+            const replyDiv = document.createElement('div');
+            replyDiv.className = 'message-reply';
+            const author = document.createElement('div');
+            author.className = 'message-reply-author';
+            author.textContent = msg.replyTo.author || '';
+            const preview = document.createElement('div');
+            preview.textContent = msg.replyTo.content || '';
+            replyDiv.appendChild(author);
+            replyDiv.appendChild(preview);
+            messageDiv.appendChild(replyDiv);
+        }
+
+        if (msg.type === 'imageMessage' && msg.imageUrl) {
+            const img = document.createElement('img');
+            img.src = msg.imageUrl;
+            img.alt = '发送的图片';
+            img.loading = 'lazy';
+            img.onclick = () => window.open(msg.imageUrl, '_blank');
+            bubbleDiv.appendChild(img);
+        } else if ((msg.type === 'fileMessage' || msg.type === 'privateFileMessage') && msg.fileUrl) {
+            const fileDiv = document.createElement('div');
+            fileDiv.className = 'message-file';
+            fileDiv.onclick = () => window.open(msg.fileUrl, '_blank');
+
+            const fileIcon = document.createElement('span');
+            fileIcon.className = 'message-file-icon';
+            fileIcon.textContent = '📄';
+
+            const fileInfo = document.createElement('div');
+            fileInfo.className = 'message-file-info';
+
+            const fileName = document.createElement('div');
+            fileName.className = 'message-file-name';
+            fileName.textContent = msg.fileName || '文件';
+
+            const fileSize = document.createElement('div');
+            fileSize.className = 'message-file-size';
+            fileSize.textContent = formatFileSize(msg.fileSize || 0);
+
+            fileInfo.appendChild(fileName);
+            fileInfo.appendChild(fileSize);
+            fileDiv.appendChild(fileIcon);
+            fileDiv.appendChild(fileInfo);
+
+            if (msg.content && msg.content !== ('[文件] ' + msg.fileName)) {
+                const textPart = document.createElement('div');
+                textPart.textContent = msg.content;
+                bubbleDiv.appendChild(textPart);
+            }
+            bubbleDiv.appendChild(fileDiv);
+        } else if (msg.type === 'voiceMessage' && msg.fileUrl) {
+            renderVoiceBubble(bubbleDiv, msg);
+        } else if (msg.type === 'locationMessage' && msg.latitude != null && msg.longitude != null) {
+            const locationDiv = document.createElement('div');
+            locationDiv.className = 'message-location';
+            locationDiv.onclick = () => {
+                window.open('https://uri.amap.com/marker?position=' + msg.longitude + ',' + msg.latitude + '&name=位置&coordinate=wgs84&callnative=0', '_blank');
+            };
+            const infoDiv = document.createElement('div');
+            infoDiv.className = 'message-location-info';
+            infoDiv.textContent = '📍 ' + Number(msg.latitude).toFixed(4) + ', ' + Number(msg.longitude).toFixed(4);
+            locationDiv.appendChild(infoDiv);
+            bubbleDiv.appendChild(locationDiv);
+        } else {
+            const contentResult = processMessageContent(msg.content, msg.isEncrypted);
+            if (msg.isEncrypted) {
+                bubbleDiv.textContent = contentResult.text;
+            } else {
+                const html = renderMarkdown(contentResult.text || '');
+                bubbleDiv.innerHTML = '<div class="markdown-body">' + html + '</div>';
+                highlightMentions(bubbleDiv);
+                attachLinkPreview(bubbleDiv, contentResult.text || '');
+            }
+        }
+
+        const infoDiv = document.createElement('div');
+        infoDiv.className = 'message-info';
+
+        const usernameSpan = document.createElement('span');
+        usernameSpan.className = 'message-username';
+        usernameSpan.dataset.username = msg.username;
+        usernameSpan.textContent = msg.username;
+        infoDiv.appendChild(usernameSpan);
+
+        if (adminUsers.has(msg.username) || msg.admin) {
+            const badge = document.createElement('span');
+            badge.className = 'admin-badge-inline';
+            badge.textContent = '🛡️';
+            badge.title = '管理员';
+            infoDiv.appendChild(badge);
+        }
+
+        const timestampSpan = document.createElement('span');
+        timestampSpan.textContent = ' ' + (msg.timestamp || '');
+        infoDiv.appendChild(timestampSpan);
+
+        if (msg.edited) {
+            const editedSpan = document.createElement('span');
+            editedSpan.textContent = ' (已编辑)';
+            infoDiv.appendChild(editedSpan);
+        }
+
+        if (msg.isPrivate) {
+            const privateBadge = document.createElement('span');
+            privateBadge.className = 'private-badge';
+            privateBadge.textContent = '私';
+            infoDiv.appendChild(privateBadge);
+        }
+
+        const actionsDiv = document.createElement('div');
+        actionsDiv.className = 'message-actions';
+
+        const replyBtn = document.createElement('button');
+        replyBtn.className = 'message-action-btn reply';
+        replyBtn.textContent = '回复';
+        replyBtn.onclick = () => {
+            setReply(msg.id, msg.username, msg.content || '[媒体消息]');
+            messageInput.focus();
+        };
+        actionsDiv.appendChild(replyBtn);
+
+        if (msg.username === currentUsername) {
+            const recallBtn = document.createElement('button');
+            recallBtn.className = 'message-action-btn recall';
+            recallBtn.textContent = '撤回';
+            recallBtn.onclick = () => recallMessage(msg.id);
+            actionsDiv.appendChild(recallBtn);
+
+            const editBtn = document.createElement('button');
+            editBtn.className = 'message-action-btn edit';
+            editBtn.textContent = '编辑';
+            editBtn.onclick = () => startEditMessage(msg.id);
+            actionsDiv.appendChild(editBtn);
+        }
+
+        if (isAdmin) {
+            const deleteBtn = document.createElement('button');
+            deleteBtn.className = 'message-action-btn admin-delete';
+            deleteBtn.textContent = '删除';
+            deleteBtn.onclick = () => {
+                if (!confirm('确定删除这条消息？')) return;
+                ws.send(JSON.stringify({
+                    type: 'adminAction',
+                    action: 'deleteMessage',
+                    messageId: msg.id
+                }));
+            };
+            actionsDiv.appendChild(deleteBtn);
+        }
+
+        const reactBtn = document.createElement('button');
+        reactBtn.className = 'message-action-btn react';
+        reactBtn.textContent = '👍';
+        reactBtn.onclick = (e) => {
+            e.stopPropagation();
+            showReactionSelector(msg.id, reactBtn);
+        };
+        actionsDiv.appendChild(reactBtn);
+
+        const starBtn = document.createElement('button');
+        starBtn.className = 'message-action-btn star';
+        starBtn.textContent = starredMessages.includes(msg.id) ? '★' : '☆';
+        starBtn.onclick = () => toggleStarMessage(msg.id);
+        actionsDiv.appendChild(starBtn);
+
+        infoDiv.appendChild(actionsDiv);
+
+        if (msg.username === currentUsername && !msg.isPrivate) {
+            const readStatus = document.createElement('span');
+            readStatus.className = 'read-status';
+            readStatus.id = 'read-' + msg.id;
+            const readCount = msg.reads ? Object.keys(msg.reads).length : 0;
+            if (readCount > 0) {
+                readStatus.textContent = '已读 ' + readCount + ' 人';
+                readStatus.classList.add('read');
+                readStatus.onclick = () => showReadList(msg.id, msg.reads);
+            } else {
+                readStatus.textContent = '未读';
+            }
+            infoDiv.appendChild(readStatus);
+        }
+
+        messageDiv.appendChild(avatarDiv);
+        messageDiv.appendChild(bubbleDiv);
+        messageDiv.appendChild(infoDiv);
+
+        if (msg.tags && msg.tags.length > 0) {
+            const tagsDiv = document.createElement('div');
+            tagsDiv.className = 'message-tags';
+            msg.tags.forEach(tagObj => {
+                const tagSpan = document.createElement('span');
+                tagSpan.className = 'message-tag ' + tagObj.color;
+                tagSpan.textContent = tagObj.tag;
+                tagsDiv.appendChild(tagSpan);
+            });
+            messageDiv.appendChild(tagsDiv);
+            messageDiv.classList.add('with-tag');
+        }
+
+        if (msg.reactions && Object.keys(msg.reactions).length > 0) {
+            renderReactionGroup(messageDiv, msg.reactions);
+        }
+
+        messagesArea.appendChild(messageDiv);
+
+        addMessageAnimation(messageDiv, msg.username === currentUsername);
+        addSentIndicator(messageDiv);
+
+        messageDiv.addEventListener('click', () => {
+            actionsDiv.style.display = 'flex';
+        });
+
+        if (msg.username !== currentUsername && !msg.isPrivate && msg.id != null) {
+            const fresh = !msg.createdAt || Date.now() - msg.createdAt < 5 * 60 * 1000;
+            if (fresh) {
+                ws.send(JSON.stringify({ type: 'readMessage', messageId: msg.id }));
+            }
+        }
+    };
+
+    function renderReactionGroup(container, reactions) {
+        const groups = {};
+        Object.keys(reactions).forEach(user => {
+            const emoji = reactions[user];
+            if (!emoji) return;
+            if (!groups[emoji]) groups[emoji] = [];
+            groups[emoji].push(user);
+        });
+
+        const reactionsDiv = document.createElement('div');
+        reactionsDiv.className = 'message-reactions';
+        Object.keys(groups).forEach(emoji => {
+            const users = groups[emoji];
+            const span = document.createElement('span');
+            span.className = 'message-reaction';
+
+            const emojiSpan = document.createElement('span');
+            emojiSpan.className = 'reaction-emoji';
+            emojiSpan.textContent = emoji;
+
+            const countSpan = document.createElement('span');
+            countSpan.className = 'reaction-count';
+            countSpan.textContent = users.length;
+
+            span.appendChild(emojiSpan);
+            span.appendChild(countSpan);
+            span.title = users.join(', ');
+            reactionsDiv.appendChild(span);
+        });
+        container.appendChild(reactionsDiv);
+    }
+
+    function renderVoiceBubble(bubbleDiv, msg) {
+        const wrap = document.createElement('div');
+        wrap.className = 'voice-message';
+
+        const playBtn = document.createElement('button');
+        playBtn.className = 'voice-play-btn';
+        playBtn.textContent = '▶';
+        playBtn.title = '播放语音';
+
+        const waveDiv = document.createElement('div');
+        waveDiv.className = 'voice-waveform';
+        const bars = (Array.isArray(msg.waveform) && msg.waveform.length ? msg.waveform : [30, 45, 35, 55, 40, 60, 35, 50, 30, 45, 38, 52])
+            .slice(0, 40);
+        const barEls = bars.map(height => {
+            const bar = document.createElement('span');
+            bar.className = 'voice-bar';
+            bar.style.height = Math.max(8, Math.min(100, Number(height) || 30)) + '%';
+            waveDiv.appendChild(bar);
+            return bar;
+        });
+
+        const durationSpan = document.createElement('span');
+        durationSpan.className = 'voice-duration';
+        durationSpan.textContent = formatDuration(msg.duration || 0);
+
+        wrap.appendChild(playBtn);
+        wrap.appendChild(waveDiv);
+        wrap.appendChild(durationSpan);
+        bubbleDiv.appendChild(wrap);
+
+        const audio = new Audio(msg.fileUrl);
+        audio.preload = 'metadata';
+
+        playBtn.onclick = () => {
+            if (audio.paused) {
+                audio.play().catch(() => alert('无法播放该语音'));
+            } else {
+                audio.pause();
+            }
+        };
+        audio.onplay = () => { playBtn.textContent = '⏸'; };
+        audio.onpause = () => { playBtn.textContent = '▶'; };
+        audio.onended = () => {
+            playBtn.textContent = '▶';
+            barEls.forEach(bar => bar.classList.remove('passed'));
+        };
+        audio.ontimeupdate = () => {
+            const ratio = audio.duration ? audio.currentTime / audio.duration : 0;
+            const passed = Math.floor(ratio * barEls.length);
+            barEls.forEach((bar, index) => {
+                bar.classList.toggle('passed', index < passed);
+            });
+            durationSpan.textContent = formatDuration(audio.duration ? audio.duration - audio.currentTime : msg.duration || 0);
+        };
     }
 
     // 在页面加载完成后初始化新功能

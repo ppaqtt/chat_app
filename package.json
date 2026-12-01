@@ -10,6 +10,12 @@
     "get-ip": "node get-ip.js"
   },
   "dependencies": {
+    "@highlightjs/cdn-assets": "^11.12.0",
+    "better-sqlite3": "^13.2.0",
+    "busboy": "^1.6.0",
+    "dompurify": "^3.5.0",
+    "highlight.js": "^11.12.0",
+    "marked": "^18.4.0",
     "ws": "^8.20.1"
   },
   "keywords": [
