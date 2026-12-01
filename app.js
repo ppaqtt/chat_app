@@ -784,6 +784,10 @@ document.addEventListener('DOMContentLoaded', function() {
     async function checkNicknamePolicy(name) {
         try {
             const response = await fetch('/api/nickname/check?name=' + encodeURIComponent(name));
+            // 被限流时交给服务端在登录/改名时做最终校验，不阻塞正常用户
+            if (response.status === 429) {
+                return { ok: true, rateLimited: true };
+            }
             const data = await response.json();
             return data && typeof data.ok === 'boolean' ? data : { ok: true };
         } catch (error) {
@@ -1095,6 +1099,7 @@ document.addEventListener('DOMContentLoaded', function() {
             case 'votes':
             case 'newVote':
             case 'updateVote':
+            case 'deleteVote':
                 handleVote(data);
                 break;
             case 'historyPage':
@@ -4257,6 +4262,9 @@ document.addEventListener('DOMContentLoaded', function() {
         if (data.votes) {
             votes = data.votes;
             renderVoteList();
+        } else if (data.type === 'deleteVote') {
+            votes = votes.filter(vote => String(vote.id) !== String(data.voteId));
+            renderVoteList();
         } else if (data.vote) {
             const existingIndex = votes.findIndex(v => v.id === data.vote.id);
             if (existingIndex !== -1) {
@@ -4281,8 +4289,9 @@ document.addEventListener('DOMContentLoaded', function() {
             item.className = 'vote-item';
             item.dataset.voteId = vote.id;
 
-            const isEnded = vote.deadline && new Date(vote.deadline) < new Date();
+            const isEnded = !!vote.ended || !!(vote.deadline && new Date(vote.deadline) < new Date());
             const hasVoted = vote.voters && vote.voters[currentUsername];
+            const canManage = vote.creator === currentUsername || isAdmin;
 
             let optionsHtml = '';
             vote.options.forEach((option, index) => {
@@ -4319,11 +4328,28 @@ document.addEventListener('DOMContentLoaded', function() {
                 <div class="vote-options-list">${optionsHtml}</div>
                 ${!isEnded && !hasVoted ? '<button class="vote-action">投票</button>' : ''}
                 ${vote.voters ? `<div class="vote-voters-list">总投票人数: ${Object.keys(vote.voters).length}</div>` : ''}
+                ${canManage ? `
+                    <div class="vote-manage-actions">
+                        ${!isEnded ? '<button class="vote-manage-btn end">结束投票</button>' : ''}
+                        <button class="vote-manage-btn delete">删除投票</button>
+                    </div>
+                ` : ''}
             `;
 
             if (!isEnded && !hasVoted) {
                 const voteBtn = item.querySelector('.vote-action');
                 voteBtn.onclick = () => submitVote(vote.id, vote.multiSelect);
+            }
+
+            if (canManage) {
+                const endBtn = item.querySelector('.vote-manage-btn.end');
+                if (endBtn) {
+                    endBtn.onclick = () => manageVote(vote.id, 'endVote', '确定结束这个投票？结束后不能再投票');
+                }
+                const deleteBtn = item.querySelector('.vote-manage-btn.delete');
+                if (deleteBtn) {
+                    deleteBtn.onclick = () => manageVote(vote.id, 'deleteVote', '确定删除这个投票？删除后不可恢复');
+                }
             }
 
             const optionDivs = item.querySelectorAll('.vote-option');
@@ -4373,6 +4399,18 @@ document.addEventListener('DOMContentLoaded', function() {
                 username: currentUsername
             }));
         }
+    }
+
+    function manageVote(voteId, action, confirmText) {
+        if (!confirm(confirmText)) return;
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+            alert('连接已断开，请刷新页面后重试');
+            return;
+        }
+        ws.send(JSON.stringify({
+            type: action,
+            voteId: voteId
+        }));
     }
 
     // ========== 用户资料卡功能 ==========

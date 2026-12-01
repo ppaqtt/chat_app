@@ -129,7 +129,8 @@ CREATE TABLE IF NOT EXISTS votes (
     multi INTEGER NOT NULL DEFAULT 0,
     deadline TEXT,
     created_by TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    ended INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_votes_room ON votes(room, id);
 CREATE TABLE IF NOT EXISTS vote_ballots (
@@ -141,6 +142,16 @@ CREATE TABLE IF NOT EXISTS vote_ballots (
 );
 CREATE INDEX IF NOT EXISTS idx_vote_ballots_vote ON vote_ballots(vote_id);
 `);
+
+// 兼容旧库：补充投票 ended 字段
+try {
+    const voteColumns = db.prepare('PRAGMA table_info(votes)').all().map(column => column.name);
+    if (!voteColumns.includes('ended')) {
+        db.exec('ALTER TABLE votes ADD COLUMN ended INTEGER NOT NULL DEFAULT 0');
+    }
+} catch (error) {
+    console.warn('投票表迁移失败:', error.message);
+}
 
 function ensureRoom(name, password = '', owner = '') {
     const exists = db.prepare('SELECT name FROM rooms WHERE name = ?').get(name);
@@ -405,6 +416,7 @@ function getVotePayload(row) {
         deadline: row.deadline || null,
         creator: row.created_by,
         createdAt: row.created_at,
+        ended: !!row.ended,
         votes: voteMap,
         voters
     };
@@ -415,6 +427,7 @@ function getRoomVotes(room) {
 }
 
 function isVoteEnded(vote) {
+    if (vote.ended) return true;
     if (!vote.deadline) return false;
     const time = new Date(vote.deadline).getTime();
     return Number.isFinite(time) && time < Date.now();
@@ -438,6 +451,48 @@ function sendMuteNotice(ws, until, room) {
         message: until === 0 ? '你已被永久禁言' : `你已被禁言，解除时间：${formatTime(until)}`
     });
 }
+
+// ========== 昵称检查限流 ==========
+const NICKNAME_CHECK_LIMIT = Math.max(1, Number(process.env.NICKNAME_CHECK_LIMIT) || 30);
+const NICKNAME_CHECK_WINDOW_MS = Math.max(1000, Number(process.env.NICKNAME_CHECK_WINDOW_MS) || 60000);
+const nicknameCheckBuckets = new Map();
+
+function getClientIp(req) {
+    if (process.env.CHAT_TRUST_PROXY === '1') {
+        const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+        if (forwarded) return forwarded;
+    }
+    return req.socket.remoteAddress || 'unknown';
+}
+
+function consumeNicknameCheckQuota(ip) {
+    const now = Date.now();
+    const bucket = nicknameCheckBuckets.get(ip);
+    if (!bucket || now >= bucket.resetAt) {
+        nicknameCheckBuckets.set(ip, { count: 1, resetAt: now + NICKNAME_CHECK_WINDOW_MS });
+        return { limited: false, remaining: NICKNAME_CHECK_LIMIT - 1, retryAfter: 0 };
+    }
+    if (bucket.count >= NICKNAME_CHECK_LIMIT) {
+        return {
+            limited: true,
+            remaining: 0,
+            retryAfter: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000))
+        };
+    }
+    bucket.count += 1;
+    return {
+        limited: false,
+        remaining: NICKNAME_CHECK_LIMIT - bucket.count,
+        retryAfter: 0
+    };
+}
+
+setInterval(() => {
+    const now = Date.now();
+    nicknameCheckBuckets.forEach((bucket, ip) => {
+        if (now >= bucket.resetAt) nicknameCheckBuckets.delete(ip);
+    });
+}, 5 * 60 * 1000).unref();
 
 // ========== HTTP 辅助 ==========
 function sendJson(res, status, payload) {
@@ -895,6 +950,24 @@ const server = http.createServer((req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/nickname/check') {
+        const quota = consumeNicknameCheckQuota(getClientIp(req));
+        if (quota.limited) {
+            res.writeHead(429, {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'Retry-After': String(quota.retryAfter),
+                'X-RateLimit-Limit': String(NICKNAME_CHECK_LIMIT),
+                'X-RateLimit-Remaining': '0'
+            });
+            res.end(JSON.stringify({
+                ok: false,
+                error: 'rate_limited',
+                message: `昵称检查过于频繁，请 ${quota.retryAfter} 秒后再试`
+            }));
+            return;
+        }
+        res.setHeader('X-RateLimit-Limit', String(NICKNAME_CHECK_LIMIT));
+        res.setHeader('X-RateLimit-Remaining', String(quota.remaining));
         const result = validateNickname(parsed.searchParams.get('name') || '');
         return sendJson(res, result.ok ? 200 : 400, result);
     }
@@ -1379,6 +1452,41 @@ wss.on('connection', (ws) => {
                 castBallots();
                 const updated = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
                 broadcastToRoom(currentRoom, { type: 'updateVote', vote: getVotePayload(updated) });
+
+            } else if (data.type === 'endVote') {
+                const voteId = Number(data.voteId);
+                if (!Number.isFinite(voteId)) return;
+                const row = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
+                if (!row || row.room !== currentRoom) {
+                    return sendTo(ws, { type: 'error', message: '投票不存在' });
+                }
+                if (row.created_by !== username && !isAdmin(username)) {
+                    return sendTo(ws, { type: 'error', message: '只有创建者或管理员可以结束投票' });
+                }
+                db.prepare('UPDATE votes SET ended = 1 WHERE id = ?').run(voteId);
+                const updated = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
+                broadcastToRoom(currentRoom, { type: 'updateVote', vote: getVotePayload(updated) });
+
+            } else if (data.type === 'deleteVote') {
+                const voteId = Number(data.voteId);
+                if (!Number.isFinite(voteId)) return;
+                const row = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
+                if (!row || row.room !== currentRoom) {
+                    return sendTo(ws, { type: 'error', message: '投票不存在' });
+                }
+                if (row.created_by !== username && !isAdmin(username)) {
+                    return sendTo(ws, { type: 'error', message: '只有创建者或管理员可以删除投票' });
+                }
+                const removeVote = db.transaction(() => {
+                    db.prepare('DELETE FROM vote_ballots WHERE vote_id = ?').run(voteId);
+                    db.prepare('DELETE FROM votes WHERE id = ?').run(voteId);
+                });
+                removeVote();
+                broadcastToRoom(currentRoom, {
+                    type: 'deleteVote',
+                    voteId: String(voteId),
+                    room: currentRoom
+                });
 
             } else if (data.type === 'createRoom') {
                 const name = String(data.roomName || '').trim().slice(0, 30);
