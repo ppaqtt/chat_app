@@ -4330,7 +4330,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 ${vote.voters ? `<div class="vote-voters-list">总投票人数: ${Object.keys(vote.voters).length}</div>` : ''}
                 ${canManage ? `
                     <div class="vote-manage-actions">
-                        ${!isEnded ? '<button class="vote-manage-btn end">结束投票</button>' : ''}
+                        ${isEnded
+                            ? '<button class="vote-manage-btn reopen">重新开启</button>'
+                            : '<button class="vote-manage-btn end">结束投票</button>'}
                         <button class="vote-manage-btn delete">删除投票</button>
                     </div>
                 ` : ''}
@@ -4345,6 +4347,10 @@ document.addEventListener('DOMContentLoaded', function() {
                 const endBtn = item.querySelector('.vote-manage-btn.end');
                 if (endBtn) {
                     endBtn.onclick = () => manageVote(vote.id, 'endVote', '确定结束这个投票？结束后不能再投票');
+                }
+                const reopenBtn = item.querySelector('.vote-manage-btn.reopen');
+                if (reopenBtn) {
+                    reopenBtn.onclick = () => manageVote(vote.id, 'reopenVote', '确定重新开启这个投票？');
                 }
                 const deleteBtn = item.querySelector('.vote-manage-btn.delete');
                 if (deleteBtn) {

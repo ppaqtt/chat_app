@@ -1467,6 +1467,29 @@ wss.on('connection', (ws) => {
                 const updated = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
                 broadcastToRoom(currentRoom, { type: 'updateVote', vote: getVotePayload(updated) });
 
+            } else if (data.type === 'reopenVote') {
+                const voteId = Number(data.voteId);
+                if (!Number.isFinite(voteId)) return;
+                const row = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
+                if (!row || row.room !== currentRoom) {
+                    return sendTo(ws, { type: 'error', message: '投票不存在' });
+                }
+                if (row.created_by !== username && !isAdmin(username)) {
+                    return sendTo(ws, { type: 'error', message: '只有创建者或管理员可以重新开启投票' });
+                }
+                if (!isVoteEnded(getVotePayload(row))) {
+                    return sendTo(ws, { type: 'error', message: '投票尚未结束，无需重新开启' });
+                }
+                // 截止时间已过则清空截止时间，否则保留原截止时间
+                let deadline = row.deadline;
+                const deadlineTime = deadline ? new Date(deadline).getTime() : NaN;
+                if (Number.isFinite(deadlineTime) && deadlineTime <= Date.now()) {
+                    deadline = null;
+                }
+                db.prepare('UPDATE votes SET ended = 0, deadline = ? WHERE id = ?').run(deadline, voteId);
+                const updated = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
+                broadcastToRoom(currentRoom, { type: 'updateVote', vote: getVotePayload(updated) });
+
             } else if (data.type === 'deleteVote') {
                 const voteId = Number(data.voteId);
                 if (!Number.isFinite(voteId)) return;
