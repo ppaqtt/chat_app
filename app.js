@@ -231,6 +231,13 @@ document.addEventListener('DOMContentLoaded', function() {
     let hasMoreHistory = false;
     let loadingHistory = false;
     let currentDmPeer = null;
+    let dmHistoryHasMore = false;
+    let dmHistoryLoading = false;
+    let dmHistoryMode = 'initial';
+    let loginInProgress = false;
+    let loggedIn = false;
+    let lastSystemMessage = '';
+    let lastSystemMessageAt = 0;
     let searchRequestSeq = 0;
     let searchTimer = null;
     let linkPreviewCache = new Map();
@@ -765,6 +772,9 @@ document.addEventListener('DOMContentLoaded', function() {
         isPrivateMode = false;
         privateTarget = null;
         currentDmPeer = null;
+        dmHistoryHasMore = false;
+        dmHistoryLoading = false;
+        loadingHistory = false;
         groupChatBtn.classList.add('active');
         privateChatBtn.classList.remove('active');
         privateChatPanel.classList.remove('active');
@@ -801,12 +811,21 @@ document.addEventListener('DOMContentLoaded', function() {
             return;
         }
 
+        // 防止重复点击/回车导致同一页面建立多条 WebSocket 连接
+        if (loginInProgress || loggedIn) return;
+        if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
+
+        loginInProgress = true;
+        loginBtn.disabled = true;
+        loginBtn.textContent = '连接中...';
+
         currentUsername = username;
         const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(wsProtocol + '//' + window.location.host);
+        const socket = new WebSocket(wsProtocol + '//' + window.location.host);
+        ws = socket;
 
-        ws.onopen = () => {
-            ws.send(JSON.stringify({
+        socket.onopen = () => {
+            socket.send(JSON.stringify({
                 type: 'login',
                 username: username,
                 avatar: '',
@@ -814,24 +833,36 @@ document.addEventListener('DOMContentLoaded', function() {
             }));
         };
 
-        ws.onmessage = (event) => {
+        socket.onmessage = (event) => {
             const data = JSON.parse(event.data);
             handleMessage(data);
         };
 
-        ws.onerror = (error) => {
+        socket.onerror = (error) => {
             console.error('WebSocket 错误:', error);
+            loginInProgress = false;
+            loginBtn.disabled = false;
+            loginBtn.textContent = '进入聊天室';
             alert('连接失败，请刷新页面重试');
         };
 
-        ws.onclose = () => {
+        socket.onclose = () => {
             console.log('WebSocket 连接已关闭');
+            loginInProgress = false;
+            loggedIn = false;
+            loginBtn.disabled = false;
+            loginBtn.textContent = '进入聊天室';
+            if (ws === socket) ws = null;
         };
     }
 
     function handleMessage(data) {
         switch(data.type) {
             case 'loginSuccess':
+                loginInProgress = false;
+                loggedIn = true;
+                loginBtn.disabled = false;
+                loginBtn.textContent = '进入聊天室';
                 loginScreen.style.display = 'none';
                 currentUsername = data.username;
                 currentAvatar = data.avatar;
@@ -870,6 +901,10 @@ document.addEventListener('DOMContentLoaded', function() {
                 break;
             case 'loginFailed':
                 alert(data.message || '登录失败，请重试');
+                loginInProgress = false;
+                loggedIn = false;
+                loginBtn.disabled = false;
+                loginBtn.textContent = '进入聊天室';
                 if (ws) {
                     ws.close();
                     ws = null;
@@ -951,6 +986,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 isPrivateMode = false;
                 privateTarget = null;
                 currentDmPeer = null;
+                dmHistoryHasMore = false;
+                dmHistoryLoading = false;
+                loadingHistory = false;
                 roomLocks = new Set(data.lockedRooms || []);
                 hasMoreHistory = !!data.hasMore;
                 messageInput.placeholder = '在 ' + currentRoom + ' 发消息...';
@@ -1045,6 +1083,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 break;
             case 'messageDeleted':
                 handleMessageDeleted(data.messageId);
+                break;
+            case 'messageEdited':
+                applyMessageEdit(data.messageId, data.content, data.edited !== false);
                 break;
             case 'adminUsers':
                 adminUsers = new Set(data.adminUsers || []);
@@ -1629,6 +1670,12 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function addSystemMessage(text) {
+        const now = Date.now();
+        // 同一条系统提示 2 秒内只展示一次，避免多端/重复连接造成重复
+        if (text === lastSystemMessage && now - lastSystemMessageAt < 2000) return;
+        lastSystemMessage = text;
+        lastSystemMessageAt = now;
+
         const messageDiv = document.createElement('div');
         messageDiv.className = 'message system';
 
@@ -1748,6 +1795,16 @@ document.addEventListener('DOMContentLoaded', function() {
             return;
         }
 
+        // 服务端已按用户名去重，这里再做一次防御，过滤异常条目
+        const seen = new Set();
+        users = users.filter(user => {
+            if (!user || typeof user.username !== 'string') return false;
+            const name = user.username.trim();
+            if (!name || seen.has(name)) return false;
+            seen.add(name);
+            return true;
+        });
+
         usersList.innerHTML = '<span>在线：' + users.length + ' 人</span>';
 
         privateChatUsers.innerHTML = '';
@@ -1809,6 +1866,10 @@ document.addEventListener('DOMContentLoaded', function() {
         privateTarget = username;
         currentDmPeer = username;
         isPrivateMode = true;
+        dmHistoryHasMore = false;
+        dmHistoryLoading = true;
+        dmHistoryMode = 'initial';
+        loadingHistory = true;
         privateChatPanel.classList.remove('active');
         messageInput.placeholder = '私聊 ' + username + '...';
         messagesArea.innerHTML = '';
@@ -1823,12 +1884,17 @@ document.addEventListener('DOMContentLoaded', function() {
             addMessage(msg);
         });
         scrollToBottom();
+        showHistoryLoader('加载聊天记录...');
 
         if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({
                 type: 'loadDmHistory',
                 peer: username
             }));
+        } else {
+            dmHistoryLoading = false;
+            loadingHistory = false;
+            removeHistoryLoader();
         }
     }
 
@@ -3084,13 +3150,15 @@ document.addEventListener('DOMContentLoaded', function() {
             return;
         }
         
-        const msgIndex = allMessages.findIndex(m => m.id === editingMessageId);
-        if (msgIndex !== -1) {
-            allMessages[msgIndex].content = newContent;
-            allMessages[msgIndex].edited = true;
-            refreshMessages();
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+                type: 'editMessage',
+                messageId: editingMessageId,
+                content: newContent
+            }));
         }
-        
+        applyMessageEdit(editingMessageId, newContent, true);
+
         cancelEditMessage();
     }
 
@@ -4194,21 +4262,21 @@ document.addEventListener('DOMContentLoaded', function() {
                                name="vote-${vote.id}" 
                                ${hasVoted || isEnded ? 'disabled' : ''} 
                                ${isSelected ? 'checked' : ''}>
-                        <span class="vote-option-text">${option}</span>
+                        <span class="vote-option-text">${escapeHtml(option)}</span>
                         <div class="vote-option-bar">
                             <div class="vote-option-bar-fill" style="width: ${hasVoted ? percent : 0}%"></div>
                         </div>
                         <span class="vote-option-percent">${hasVoted ? percent + '%' : '-'}</span>
                     </div>
-                    ${hasVoted && voters.length > 0 ? `<div class="vote-option-voters">投票者: ${voters.join(', ')}</div>` : ''}
+                    ${hasVoted && voters.length > 0 ? `<div class="vote-option-voters">投票者: ${escapeHtml(voters.join(', '))}</div>` : ''}
                 `;
             });
 
             item.innerHTML = `
                 <div class="vote-item-header">
                     <div>
-                        <div class="vote-item-title">${vote.title}</div>
-                        <div class="vote-item-meta">创建者: ${vote.creator} | 截止: ${vote.deadline || '无限制'}</div>
+                        <div class="vote-item-title">${escapeHtml(vote.title)}</div>
+                        <div class="vote-item-meta">创建者: ${escapeHtml(vote.creator)} | 截止: ${escapeHtml(vote.deadline || '无限制')}</div>
                     </div>
                     <span class="vote-item-status ${isEnded ? 'ended' : ''}">${isEnded ? '已结束' : '进行中'}</span>
                 </div>
@@ -6406,7 +6474,27 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 
     function loadOlderMessages() {
-        if (loadingHistory || !hasMoreHistory || isPrivateMode) return;
+        if (loadingHistory) return;
+
+        if (isPrivateMode) {
+            if (!privateTarget || !dmHistoryHasMore || dmHistoryLoading) return;
+            const dmMessages = allMessages
+                .filter(m => m.isPrivate && (m.toUser === privateTarget || m.username === privateTarget))
+                .sort((a, b) => Number(a.id) - Number(b.id));
+            if (dmMessages.length === 0) return;
+            dmHistoryLoading = true;
+            dmHistoryMode = 'older';
+            loadingHistory = true;
+            showHistoryLoader('加载更多聊天记录...');
+            ws.send(JSON.stringify({
+                type: 'loadDmHistory',
+                peer: privateTarget,
+                beforeId: dmMessages[0].id
+            }));
+            return;
+        }
+
+        if (!hasMoreHistory) return;
         const firstGroupMessage = allMessages.find(m => !m.isPrivate);
         if (!firstGroupMessage) return;
         loadingHistory = true;
@@ -6445,8 +6533,14 @@ document.addEventListener('DOMContentLoaded', function() {
 
     function handleDmHistory(data) {
         if (!privateTarget || data.peer !== privateTarget) return;
-        if (mergeHistoryMessages(data.messages)) {
-            refreshMessagesWithDateDividers();
+        const wasOlder = dmHistoryMode === 'older';
+        const added = mergeHistoryMessages(data.messages);
+        dmHistoryHasMore = !!data.hasMore;
+        dmHistoryLoading = false;
+        loadingHistory = false;
+        removeHistoryLoader();
+        if (added) {
+            refreshMessagesWithDateDividers({ preserveScroll: wasOlder });
         }
     }
 
@@ -6475,6 +6569,39 @@ document.addEventListener('DOMContentLoaded', function() {
         const el = messagesArea.querySelector('[data-message-id="' + messageId + '"]');
         if (el) el.remove();
         updatePinnedMessagesBar();
+    }
+
+    function applyMessageEdit(messageId, content, edited) {
+        const target = allMessages.find(m => String(m.id) === String(messageId));
+        if (target) {
+            target.content = content;
+            if (edited) target.edited = true;
+        }
+
+        const messageEl = messagesArea.querySelector('[data-message-id="' + messageId + '"]');
+        if (!messageEl) return;
+
+        const bubble = messageEl.querySelector('.message-bubble');
+        if (!bubble) return;
+        const html = renderMarkdown(content || '');
+        bubble.innerHTML = '<div class="markdown-body">' + html + '</div>';
+        highlightMentions(bubble);
+        attachLinkPreview(bubble, content || '');
+
+        if (edited && !messageEl.querySelector('.edited-flag')) {
+            const info = messageEl.querySelector('.message-info');
+            if (info) {
+                const flag = document.createElement('span');
+                flag.className = 'edited-flag';
+                flag.textContent = ' (已编辑)';
+                const readStatus = info.querySelector('.read-status');
+                if (readStatus) {
+                    info.insertBefore(flag, readStatus);
+                } else {
+                    info.appendChild(flag);
+                }
+            }
+        }
     }
 
     // ========== Markdown / 代码高亮 / 链接预览 ==========
@@ -7029,6 +7156,12 @@ document.addEventListener('DOMContentLoaded', function() {
         if (blockedUsers.includes(msg.username)) return;
         if (msg.id != null && messagesArea.querySelector('[data-message-id="' + msg.id + '"]')) return;
 
+        const hasMedia = (msg.type === 'imageMessage' && msg.imageUrl) ||
+            ((msg.type === 'fileMessage' || msg.type === 'privateFileMessage') && msg.fileUrl) ||
+            (msg.type === 'voiceMessage' && msg.fileUrl) ||
+            (msg.type === 'locationMessage' && msg.latitude != null && msg.longitude != null);
+        if (!hasMedia && !String(msg.content || '').trim()) return;
+
         const messageDiv = document.createElement('div');
         let messageClass = msg.username === currentUsername ? 'own' : 'other';
         if (msg.type === 'system') messageClass = 'system';
@@ -7150,6 +7283,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
         if (msg.edited) {
             const editedSpan = document.createElement('span');
+            editedSpan.className = 'edited-flag';
             editedSpan.textContent = ' (已编辑)';
             infoDiv.appendChild(editedSpan);
         }
@@ -7180,11 +7314,13 @@ document.addEventListener('DOMContentLoaded', function() {
             recallBtn.onclick = () => recallMessage(msg.id);
             actionsDiv.appendChild(recallBtn);
 
-            const editBtn = document.createElement('button');
-            editBtn.className = 'message-action-btn edit';
-            editBtn.textContent = '编辑';
-            editBtn.onclick = () => startEditMessage(msg.id);
-            actionsDiv.appendChild(editBtn);
+            if (msg.type === 'message' || msg.type === 'privateMessage') {
+                const editBtn = document.createElement('button');
+                editBtn.className = 'message-action-btn edit';
+                editBtn.textContent = '编辑';
+                editBtn.onclick = () => startEditMessage(msg.id);
+                actionsDiv.appendChild(editBtn);
+            }
         }
 
         if (isAdmin) {

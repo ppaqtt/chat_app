@@ -120,6 +120,25 @@ CREATE TABLE IF NOT EXISTS link_previews (
     data TEXT,
     created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS votes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room TEXT NOT NULL,
+    title TEXT NOT NULL,
+    options TEXT NOT NULL,
+    multi INTEGER NOT NULL DEFAULT 0,
+    deadline TEXT,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_votes_room ON votes(room, id);
+CREATE TABLE IF NOT EXISTS vote_ballots (
+    vote_id INTEGER NOT NULL,
+    username TEXT NOT NULL,
+    option_index INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (vote_id, username, option_index)
+);
+CREATE INDEX IF NOT EXISTS idx_vote_ballots_vote ON vote_ballots(vote_id);
 `);
 
 function ensureRoom(name, password = '', owner = '') {
@@ -360,6 +379,44 @@ function getLockedRooms() {
 
 function listRooms() {
     return db.prepare('SELECT name FROM rooms ORDER BY created_at ASC').all().map(r => r.name);
+}
+
+// ========== 投票 ==========
+function getVotePayload(row) {
+    const ballots = db.prepare('SELECT username, option_index FROM vote_ballots WHERE vote_id = ? ORDER BY created_at ASC').all(row.id);
+    const voteMap = {};
+    const voters = {};
+    ballots.forEach(ballot => {
+        if (!voteMap[ballot.option_index]) voteMap[ballot.option_index] = [];
+        if (!voteMap[ballot.option_index].includes(ballot.username)) {
+            voteMap[ballot.option_index].push(ballot.username);
+        }
+        if (!voters[ballot.username]) voters[ballot.username] = [];
+        if (!voters[ballot.username].includes(ballot.option_index)) {
+            voters[ballot.username].push(ballot.option_index);
+        }
+    });
+    return {
+        id: String(row.id),
+        title: row.title,
+        options: safeJson(row.options, []),
+        multiSelect: !!row.multi,
+        deadline: row.deadline || null,
+        creator: row.created_by,
+        createdAt: row.created_at,
+        votes: voteMap,
+        voters
+    };
+}
+
+function getRoomVotes(room) {
+    return db.prepare('SELECT * FROM votes WHERE room = ? ORDER BY created_at ASC').all(room).map(getVotePayload);
+}
+
+function isVoteEnded(vote) {
+    if (!vote.deadline) return false;
+    const time = new Date(vote.deadline).getTime();
+    return Number.isFinite(time) && time < Date.now();
 }
 
 // ========== 禁言 ==========
@@ -904,16 +961,27 @@ function broadcastToUser(targetUsername, data) {
 
 function getRoomUsers(room) {
     const result = [];
+    const seen = new Set();
     users.forEach(user => {
-        if (user && user.room === room) {
-            result.push({
-                username: user.username || 'Guest',
-                avatar: user.avatar || generateAvatar('Guest'),
-                admin: isAdmin(user.username)
-            });
-        }
+        if (!user || user.room !== room) return;
+        const name = typeof user.username === 'string' ? user.username.trim() : '';
+        if (!name || seen.has(name)) return;
+        seen.add(name);
+        result.push({
+            username: name,
+            avatar: user.avatar || generateAvatar(name),
+            admin: isAdmin(name)
+        });
     });
     return result;
+}
+
+function countUserSockets(name, room) {
+    let count = 0;
+    users.forEach(user => {
+        if (user && user.username === name && user.room === room) count += 1;
+    });
+    return count;
 }
 
 function notifyAdminsChanged() {
@@ -947,6 +1015,7 @@ function buildLoginPayload(user) {
         lockedRooms: getLockedRooms(),
         messages: history.messages,
         hasMore: history.hasMore,
+        votes: getRoomVotes(user.room),
         pinnedMessages,
         announcements: getAnnouncementList(),
         adminUsers: [...adminRoles.keys()],
@@ -966,6 +1035,7 @@ function buildJoinedPayload(user) {
         messages: history.messages,
         hasMore: history.hasMore,
         users: getRoomUsers(user.room),
+        votes: getRoomVotes(user.room),
         rooms: listRooms(),
         lockedRooms: getLockedRooms(),
         pinnedMessages,
@@ -1024,24 +1094,29 @@ wss.on('connection', (ws) => {
 
                 sendTo(ws, buildLoginPayload(user));
 
-                broadcastToRoom(currentRoom, {
-                    type: 'system',
-                    message: `${username} 加入了 ${currentRoom}`,
-                    users: getRoomUsers(currentRoom)
-                });
+                // 同一用户多端/重复连接时，只在首次进入房间时广播加入
+                if (countUserSockets(username, currentRoom) === 1) {
+                    broadcastToRoom(currentRoom, {
+                        type: 'system',
+                        message: `${username} 加入了 ${currentRoom}`,
+                        users: getRoomUsers(currentRoom)
+                    });
+                }
 
             } else if (!username || !users.has(ws)) {
                 sendTo(ws, { type: 'error', message: '请先登录' });
 
             } else if (data.type === 'message') {
                 if (blockedByMute(ws, username, currentRoom)) return;
+                const content = cleanText(data.content);
+                if (!content.trim()) return;
                 const row = insertMessage({
                     scope: 'room',
                     room: currentRoom,
                     username,
                     avatar,
                     type: 'message',
-                    content: cleanText(data.content),
+                    content,
                     reply_to: data.replyTo
                 });
                 broadcastToRoom(currentRoom, rowToMessage(row));
@@ -1052,13 +1127,15 @@ wss.on('connection', (ws) => {
                 if (!to || !validUsername(to)) {
                     return sendTo(ws, { type: 'error', message: '私聊对象无效' });
                 }
+                const content = cleanText(data.content);
+                if (!content.trim()) return;
                 const row = insertMessage({
                     scope: 'dm',
                     room: dmKey(username, to),
                     username,
                     avatar,
                     type: 'privateMessage',
-                    content: cleanText(data.content),
+                    content,
                     to_user: to,
                     reply_to: data.replyTo
                 });
@@ -1215,6 +1292,83 @@ wss.on('connection', (ws) => {
                 db.prepare('UPDATE messages SET reads = ? WHERE id = ?').run(JSON.stringify(reads), id);
                 broadcastToRoom(row.room, { type: 'messageRead', messageId: String(id), reader: username });
 
+            } else if (data.type === 'editMessage') {
+                const id = Number(data.messageId);
+                if (!Number.isFinite(id)) return;
+                const content = cleanText(data.content);
+                if (!content.trim()) return;
+                const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
+                if (!row || row.deleted || row.recalled) {
+                    return sendTo(ws, { type: 'error', message: '消息不存在或已删除' });
+                }
+                if (row.username !== username) {
+                    return sendTo(ws, { type: 'error', message: '只能编辑自己的消息' });
+                }
+                if (row.type !== 'message' && row.type !== 'privateMessage') {
+                    return sendTo(ws, { type: 'error', message: '该类型消息不支持编辑' });
+                }
+                db.prepare('UPDATE messages SET content = ?, edited = 1 WHERE id = ?').run(content, id);
+                const event = {
+                    type: 'messageEdited',
+                    messageId: String(id),
+                    content,
+                    edited: true
+                };
+                if (row.scope === 'room') {
+                    broadcastToRoom(row.room, event);
+                } else {
+                    if (row.to_user && row.to_user !== username) broadcastToUser(row.to_user, event);
+                    sendTo(ws, event);
+                }
+
+            } else if (data.type === 'createVote') {
+                const title = cleanText(data.title, 100).trim();
+                const options = Array.isArray(data.options)
+                    ? data.options.map(option => cleanText(option, 50).trim()).filter(Boolean).slice(0, 10)
+                    : [];
+                if (!title) {
+                    return sendTo(ws, { type: 'error', message: '投票标题不能为空' });
+                }
+                if (options.length < 2) {
+                    return sendTo(ws, { type: 'error', message: '投票至少需要 2 个选项' });
+                }
+                const deadline = typeof data.deadline === 'string' ? data.deadline.slice(0, 40) : null;
+                const info = db.prepare(`
+                    INSERT INTO votes (room, title, options, multi, deadline, created_by, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                `).run(currentRoom, title, JSON.stringify(options), data.multiSelect ? 1 : 0, deadline, username, Date.now());
+                const row = db.prepare('SELECT * FROM votes WHERE id = ?').get(info.lastInsertRowid);
+                broadcastToRoom(currentRoom, { type: 'newVote', vote: getVotePayload(row) });
+
+            } else if (data.type === 'submitVote') {
+                const voteId = Number(data.voteId);
+                if (!Number.isFinite(voteId)) return;
+                const row = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
+                if (!row || row.room !== currentRoom) {
+                    return sendTo(ws, { type: 'error', message: '投票不存在' });
+                }
+                const vote = getVotePayload(row);
+                if (isVoteEnded(vote)) {
+                    return sendTo(ws, { type: 'error', message: '投票已结束' });
+                }
+                const options = vote.options;
+                let selected = Array.isArray(data.options)
+                    ? data.options.map(Number).filter(index => Number.isInteger(index) && index >= 0 && index < options.length)
+                    : [];
+                selected = [...new Set(selected)];
+                if (!vote.multiSelect) selected = selected.slice(0, 1);
+                if (selected.length === 0) {
+                    return sendTo(ws, { type: 'error', message: '请选择至少一个选项' });
+                }
+                const castBallots = db.transaction(() => {
+                    db.prepare('DELETE FROM vote_ballots WHERE vote_id = ? AND username = ?').run(voteId, username);
+                    const insert = db.prepare('INSERT OR IGNORE INTO vote_ballots (vote_id, username, option_index, created_at) VALUES (?, ?, ?, ?)');
+                    selected.forEach(index => insert.run(voteId, username, index, Date.now()));
+                });
+                castBallots();
+                const updated = db.prepare('SELECT * FROM votes WHERE id = ?').get(voteId);
+                broadcastToRoom(currentRoom, { type: 'updateVote', vote: getVotePayload(updated) });
+
             } else if (data.type === 'createRoom') {
                 const name = String(data.roomName || '').trim().slice(0, 30);
                 if (!name || /[\u0000-\u001f]/.test(name)) {
@@ -1246,7 +1400,7 @@ wss.on('connection', (ws) => {
                 currentRoom = target;
                 users.set(ws, { ...(users.get(ws) || {}), username, avatar, room: currentRoom });
 
-                if (oldRoom !== target) {
+                if (oldRoom !== target && countUserSockets(username, oldRoom) === 0) {
                     broadcastToRoom(oldRoom, {
                         type: 'system',
                         message: `${username} 离开了 ${oldRoom}`,
@@ -1254,11 +1408,13 @@ wss.on('connection', (ws) => {
                     });
                 }
                 sendTo(ws, buildJoinedPayload(users.get(ws)));
-                broadcastToRoom(target, {
-                    type: 'system',
-                    message: `${username} 加入了 ${target}`,
-                    users: getRoomUsers(target)
-                });
+                if (countUserSockets(username, target) === 1) {
+                    broadcastToRoom(target, {
+                        type: 'system',
+                        message: `${username} 加入了 ${target}`,
+                        users: getRoomUsers(target)
+                    });
+                }
 
             } else if (data.type === 'typing') {
                 broadcastToOthersInRoom(ws, currentRoom, { type: 'typing', username });
@@ -1569,11 +1725,14 @@ wss.on('connection', (ws) => {
     ws.on('close', () => {
         if (username) {
             users.delete(ws);
-            broadcastToRoom(currentRoom, {
-                type: 'system',
-                message: `${username} 离开了 ${currentRoom}`,
-                users: getRoomUsers(currentRoom)
-            });
+            // 同一用户还有其他连接时，不重复广播离开
+            if (countUserSockets(username, currentRoom) === 0) {
+                broadcastToRoom(currentRoom, {
+                    type: 'system',
+                    message: `${username} 离开了 ${currentRoom}`,
+                    users: getRoomUsers(currentRoom)
+                });
+            }
         }
     });
 });
