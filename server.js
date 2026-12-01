@@ -6,6 +6,8 @@ const WebSocket = require('ws');
 const url = require('url');
 const { validateNickname } = require('./nickname-policy');
 const { checkText: checkMessageText } = require('./content-policy');
+const pkg = require('./package.json');
+const APP_VERSION = pkg.version;
 
 const PORT = process.env.PORT || 3000;
 const UPLOAD_DIR = './uploads';
@@ -146,8 +148,12 @@ const server = http.createServer((req, res) => {
                 res.end('Server Error: ' + error.code, 'utf-8');
             }
         } else {
+            let body = content;
+            if (extname === '.html') {
+                body = String(content).split('__APP_VERSION__').join(APP_VERSION);
+            }
             res.writeHead(200, { 'Content-Type': contentType });
-            res.end(content, 'utf-8');
+            res.end(body, 'utf-8');
         }
     });
 });

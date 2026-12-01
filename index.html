@@ -165,6 +165,50 @@
             margin: 0;
         }
 
+        .version-badge {
+            display: inline-block;
+            font-size: 11px;
+            font-weight: 600;
+            color: rgba(255,255,255,0.6);
+            background: rgba(255,255,255,0.1);
+            border: 1px solid rgba(255,255,255,0.15);
+            padding: 2px 8px;
+            border-radius: 999px;
+            letter-spacing: 0.3px;
+            vertical-align: middle;
+            line-height: 1.4;
+        }
+
+        .qq-group-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-size: 12px;
+            color: rgba(255,255,255,0.7);
+            text-decoration: none;
+            background: rgba(255,255,255,0.08);
+            border: 1px solid rgba(255,255,255,0.12);
+            padding: 3px 10px;
+            border-radius: 999px;
+            transition: all 0.2s ease;
+            white-space: nowrap;
+            line-height: 1.4;
+        }
+        .qq-group-link:hover {
+            color: #fff;
+            background: rgba(139,92,246,0.35);
+            border-color: rgba(139,92,246,0.6);
+        }
+
+        .login-footer {
+            margin-top: 22px;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+
         .header-center {
             display: flex;
             justify-content: center;
@@ -5968,6 +6012,10 @@
             <h2>欢迎来到聊天室</h2>
             <input type="text" id="usernameInput" placeholder="输入你的昵称" maxlength="20" autocomplete="off">
             <button id="loginBtn">进入聊天室</button>
+            <div class="login-footer">
+                <span class="version-badge">v__APP_VERSION__</span>
+                <a class="qq-group-link" href="https://qm.qq.com/q/aaYh66iH1C" target="_blank" rel="noopener noreferrer">🐧 加入 QQ 群 1134306178</a>
+            </div>
         </div>
     </div>
 
@@ -5975,6 +6023,7 @@
         <div class="header">
             <div class="header-left">
                 <h1>极简聊天室</h1>
+                <span class="version-badge">v__APP_VERSION__</span>
                 <button class="header-btn room-btn" id="roomBtn">🏠 房间</button>
                 <div class="chat-mode-toggle">
                     <button class="chat-mode-btn active" id="groupChatBtn">群聊</button>
@@ -5985,6 +6034,7 @@
             <div class="header-center">
                 <div class="users-list" id="usersList">
                     <span>在线：0 人</span>
+                    <a class="qq-group-link" href="https://qm.qq.com/q/aaYh66iH1C" target="_blank" rel="noopener noreferrer" title="加入 QQ 群 1134306178">🐧 QQ群 1134306178</a>
                 </div>
             </div>
             
