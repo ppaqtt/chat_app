@@ -4,15 +4,71 @@ const fs = require('fs');
 const path = require('path');
 const WebSocket = require('ws');
 const url = require('url');
+const { validateNickname } = require('./nickname-policy');
 
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 const UPLOAD_DIR = './uploads';
+
+// 昵称预检接口限流：按 IP，默认 30 次 / 分钟
+const NICKNAME_CHECK_LIMIT = parseInt(process.env.NICKNAME_CHECK_LIMIT || '30', 10);
+const NICKNAME_CHECK_WINDOW_MS = parseInt(process.env.NICKNAME_CHECK_WINDOW_MS || '60000', 10);
+const rateBuckets = new Map(); // ip -> { count, resetAt }
+
+function getClientIp(req) {
+    if (process.env.CHAT_TRUST_PROXY === '1') {
+        const xff = req.headers['x-forwarded-for'];
+        if (xff) return String(xff).split(',')[0].trim();
+    }
+    return (req.connection && req.connection.remoteAddress) ||
+        (req.socket && req.socket.remoteAddress) || '';
+}
+
+// 返回 0 表示放行，>0 表示还需等待的秒数（触发限流）
+function checkRateLimit(ip) {
+    const now = Date.now();
+    let bucket = rateBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) {
+        bucket = { count: 0, resetAt: now + NICKNAME_CHECK_WINDOW_MS };
+        rateBuckets.set(ip, bucket);
+    }
+    bucket.count++;
+    if (bucket.count > NICKNAME_CHECK_LIMIT) {
+        return Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+    }
+    return 0;
+}
+
+const rateCleanupTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [ip, bucket] of rateBuckets) {
+        if (now > bucket.resetAt) rateBuckets.delete(ip);
+    }
+}, 5 * 60 * 1000);
+if (rateCleanupTimer.unref) rateCleanupTimer.unref();
 
 if (!fs.existsSync(UPLOAD_DIR)) {
     fs.mkdirSync(UPLOAD_DIR);
 }
 
 const server = http.createServer((req, res) => {
+    // 昵称合规预检（前端登录/改名前调用，按 IP 限流）
+    if (req.url.startsWith('/api/nickname/check') && req.method === 'GET') {
+        const parsed = url.parse(req.url, true);
+        const nickname = parsed.query.nickname;
+        const ip = getClientIp(req);
+        const retryAfter = checkRateLimit(ip);
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        if (retryAfter > 0) {
+            res.writeHead(429, { 'Retry-After': String(retryAfter) });
+            res.end(JSON.stringify({ ok: false, code: 'rate_limited', reason: '请求过于频繁，请稍后再试' }));
+            return;
+        }
+        const result = validateNickname(nickname);
+        res.writeHead(200);
+        res.end(JSON.stringify(result));
+        return;
+    }
+
     if (req.url === '/api/upload' && req.method === 'POST') {
         let data = [];
         req.on('data', chunk => {
@@ -128,7 +184,14 @@ wss.on('connection', (ws) => {
             const data = JSON.parse(message);
             
             if (data.type === 'login') {
-                username = data.username || 'Guest';
+                const loginName = String(data.username || '').trim();
+                const loginCheck = validateNickname(loginName);
+                if (!loginCheck.ok) {
+                    ws.send(JSON.stringify({ type: 'loginFailed', message: loginCheck.reason, code: loginCheck.code }));
+                    ws.close();
+                    return;
+                }
+                username = loginName;
                 avatar = data.avatar || generateAvatar(username);
                 currentRoom = data.room || '大厅';
                 
@@ -352,12 +415,18 @@ wss.on('connection', (ws) => {
                     username: username
                 });
             } else if (data.type === 'updateProfile') {
-                const newUsername = data.newUsername;
+                let newUsername = data.newUsername;
                 const newAvatar = data.newAvatar;
-                
+
                 const oldUsername = username;
-                
+
                 if (newUsername) {
+                    newUsername = String(newUsername).trim();
+                    const profileCheck = validateNickname(newUsername);
+                    if (!profileCheck.ok) {
+                        ws.send(JSON.stringify({ type: 'error', action: 'updateProfile', message: profileCheck.reason, code: profileCheck.code }));
+                        return;
+                    }
                     username = newUsername;
                 }
                 if (newAvatar) {

@@ -375,56 +375,52 @@ document.addEventListener('DOMContentLoaded', function() {
         avatarInput.value = '';
     });
 
-    settingsSaveBtn.addEventListener('click', () => {
+    settingsSaveBtn.addEventListener('click', async () => {
         const newNickname = nicknameInput.value.trim();
-        
-        if (newNickname && newNickname !== currentUsername) {
+        const nicknameChanged = !!newNickname && newNickname !== currentUsername;
+
+        if (!newNickname) {
+            alert('请输入昵称');
+            return;
+        }
+        if (newNickname.length < 2 || newNickname.length > 20) {
+            alert('昵称长度必须在2-20个字符之间');
+            return;
+        }
+        if (!/^[\u4e00-\u9fa5a-zA-Z0-9_]+$/.test(newNickname)) {
+            alert('昵称只能包含中文、英文、数字和下划线');
+            return;
+        }
+        if (nicknameChanged) {
+            const allowed = await precheckNickname(newNickname);
+            if (!allowed) {
+                return;
+            }
+        }
+
+        if (nicknameChanged || newAvatarUrl) {
             if (ws && ws.readyState === WebSocket.OPEN) {
                 ws.send(JSON.stringify({
                     type: 'updateProfile',
-                    newUsername: newNickname,
+                    newUsername: nicknameChanged ? newNickname : currentUsername,
                     newAvatar: newAvatarUrl
                 }));
             }
-            
-            const oldUsername = currentUsername;
-            currentUsername = newNickname;
-            
-            allMessages.forEach(msg => {
-                if (msg.username === oldUsername) {
-                    msg.username = newNickname;
-                }
-            });
-            
+            // 头像即时本地更新；昵称等服务端 profileUpdated 确认后再生效，
+            // 避免出现“本地改名成功、服务端拒绝”的错乱。
             if (newAvatarUrl) {
                 currentAvatar = newAvatarUrl;
-            }
-            
-            refreshMessages();
-            updateAvatarPreview();
-            
-            alert('设置已保存！');
-            settingsPanel.classList.remove('active');
-        } else if (!newNickname) {
-            alert('请输入昵称');
-        } else {
-            if (newAvatarUrl) {
-                currentAvatar = newAvatarUrl;
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({
-                        type: 'updateProfile',
-                        newUsername: currentUsername,
-                        newAvatar: newAvatarUrl
-                    }));
-                }
                 updateAvatarPreview();
+            }
+            if (!nicknameChanged) {
                 alert('头像已更新！');
                 settingsPanel.classList.remove('active');
-            } else {
-                alert('没有修改任何设置');
             }
+            // 昵称变更：等待 profileUpdated（成功）或 error（失败回滚）
+        } else {
+            alert('没有修改任何设置');
         }
-        
+
         newAvatarUrl = '';
     });
 
@@ -747,7 +743,26 @@ document.addEventListener('DOMContentLoaded', function() {
         roomPanel.classList.toggle('active');
     });
 
-    function login() {
+    // 昵称服务端预检：返回 true 表示允许继续，false 表示违规已阻止；
+    // 网络异常或 429 限流时降级放行，交由服务端登录/改名兜底校验。
+    async function precheckNickname(nickname) {
+        try {
+            const resp = await fetch('/api/nickname/check?nickname=' + encodeURIComponent(nickname));
+            if (resp.status === 429) {
+                return true;
+            }
+            const data = await resp.json();
+            if (data && data.ok === false) {
+                alert(data.reason || '昵称不符合规范，请更换');
+                return false;
+            }
+            return true;
+        } catch (e) {
+            return true;
+        }
+    }
+
+    async function login() {
         const username = usernameInput.value.trim();
         
         if (!username) {
@@ -762,6 +777,13 @@ document.addEventListener('DOMContentLoaded', function() {
 
         if (!/^[\u4e00-\u9fa5a-zA-Z0-9_]+$/.test(username)) {
             alert('昵称只能包含中文、英文、数字和下划线');
+            return;
+        }
+
+        // 服务端合规预检（失败阻止；异常/限流降级放行，由登录兜底）
+        const allowed = await precheckNickname(username);
+        if (!allowed) {
+            usernameInput.focus();
             return;
         }
 
@@ -834,6 +856,47 @@ document.addEventListener('DOMContentLoaded', function() {
                     ws = null;
                 }
                 usernameInput.focus();
+                break;
+            case 'profileUpdated':
+                // 服务端确认后再本地生效，保证前后端一致
+                if (data.username && data.username !== currentUsername) {
+                    const oldUsername = currentUsername;
+                    currentUsername = data.username;
+                    allMessages.forEach(msg => {
+                        if (msg.username === oldUsername) {
+                            msg.username = data.username;
+                            if (data.avatar) msg.avatar = data.avatar;
+                        }
+                    });
+                    if (typeof userJoinTimes === 'object' && userJoinTimes[oldUsername]) {
+                        userJoinTimes[currentUsername] = userJoinTimes[oldUsername];
+                        delete userJoinTimes[oldUsername];
+                    }
+                    refreshMessages();
+                }
+                if (data.avatar) {
+                    currentAvatar = data.avatar;
+                }
+                if (typeof updateAvatarPreview === 'function') {
+                    updateAvatarPreview();
+                }
+                if (typeof nicknameInput !== 'undefined' && nicknameInput) {
+                    nicknameInput.value = currentUsername;
+                }
+                if (settingsPanel && settingsPanel.classList.contains('active')) {
+                    alert('设置已保存！');
+                    settingsPanel.classList.remove('active');
+                }
+                break;
+            case 'error':
+                if (data.action === 'updateProfile') {
+                    alert(data.message || '昵称修改失败');
+                    if (typeof nicknameInput !== 'undefined' && nicknameInput) {
+                        nicknameInput.value = currentUsername;
+                    }
+                } else {
+                    alert(data.message || '操作失败');
+                }
                 break;
             case 'message':
                 allMessages.push(data);
