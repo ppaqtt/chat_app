@@ -9,6 +9,7 @@ const dns = require('dns').promises;
 const WebSocket = require('ws');
 const Busboy = require('busboy');
 const Database = require('better-sqlite3');
+const { validateNickname } = require('./nickname-policy');
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT = __dirname;
@@ -845,7 +846,11 @@ function handleWebhook(req, res, token) {
         if (!content) {
             return sendJson(res, 400, { error: 'content 不能为空' });
         }
-        const botName = cleanText(payload.username || 'Webhook 机器人', 20).trim() || 'Webhook 机器人';
+        const botName = cleanText(payload.username || 'Webhook机器人', 20).trim() || 'Webhook机器人';
+        const botCheck = validateNickname(botName);
+        if (!botCheck.ok) {
+            return sendJson(res, 400, { error: '机器人昵称不合规：' + botCheck.message });
+        }
         ensureRoom(hook.room);
         const row = insertMessage({
             scope: 'room',
@@ -887,6 +892,11 @@ const server = http.createServer((req, res) => {
             admins: [...adminRoles.keys()],
             messages: db.prepare('SELECT COUNT(*) AS count FROM messages WHERE deleted = 0').get().count
         });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/nickname/check') {
+        const result = validateNickname(parsed.searchParams.get('name') || '');
+        return sendJson(res, result.ok ? 200 : 400, result);
     }
 
     if (req.method === 'GET' && pathname === '/api/history') {
@@ -1067,8 +1077,9 @@ wss.on('connection', (ws) => {
         try {
             if (data.type === 'login') {
                 const requested = String(data.username || '').trim();
-                if (!validUsername(requested)) {
-                    sendTo(ws, { type: 'loginFailed', message: '昵称需为 2-20 位中文、字母、数字或下划线' });
+                const nicknameCheck = validateNickname(requested);
+                if (!nicknameCheck.ok) {
+                    sendTo(ws, { type: 'loginFailed', message: nicknameCheck.message });
                     return;
                 }
                 if (users.has(ws)) return;
@@ -1424,8 +1435,11 @@ wss.on('connection', (ws) => {
             } else if (data.type === 'updateProfile') {
                 const newUsername = String(data.newUsername || '').trim();
                 const newAvatar = typeof data.newAvatar === 'string' ? data.newAvatar : '';
-                if (newUsername && !validUsername(newUsername)) {
-                    return sendTo(ws, { type: 'error', message: '昵称格式不正确' });
+                if (newUsername) {
+                    const nicknameCheck = validateNickname(newUsername);
+                    if (!nicknameCheck.ok) {
+                        return sendTo(ws, { type: 'error', message: nicknameCheck.message });
+                    }
                 }
                 if (newUsername && newUsername !== username &&
                     users.size && [...users.values()].some(u => u.username === newUsername)) {

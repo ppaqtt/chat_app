@@ -236,6 +236,7 @@ document.addEventListener('DOMContentLoaded', function() {
     let dmHistoryMode = 'initial';
     let loginInProgress = false;
     let loggedIn = false;
+    let pendingProfileChange = null;
     let lastSystemMessage = '';
     let lastSystemMessageAt = 0;
     let searchRequestSeq = 0;
@@ -418,54 +419,41 @@ document.addEventListener('DOMContentLoaded', function() {
         avatarInput.value = '';
     });
 
-    settingsSaveBtn.addEventListener('click', () => {
+    settingsSaveBtn.addEventListener('click', async () => {
         const newNickname = nicknameInput.value.trim();
         
         if (newNickname && newNickname !== currentUsername) {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({
-                    type: 'updateProfile',
-                    newUsername: newNickname,
-                    newAvatar: newAvatarUrl
-                }));
+            const nicknameCheck = await checkNicknamePolicy(newNickname);
+            if (!nicknameCheck.ok) {
+                alert(nicknameCheck.message || '昵称不合规，请更换');
+                nicknameInput.value = currentUsername;
+                return;
             }
-            
-            const oldUsername = currentUsername;
-            currentUsername = newNickname;
-            
-            allMessages.forEach(msg => {
-                if (msg.username === oldUsername) {
-                    msg.username = newNickname;
-                }
-            });
-            
-            if (newAvatarUrl) {
-                currentAvatar = newAvatarUrl;
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                alert('连接已断开，请刷新页面后重试');
+                return;
             }
-            
-            refreshMessages();
-            updateAvatarPreview();
-            
-            alert('设置已保存！');
-            settingsPanel.classList.remove('active');
+            pendingProfileChange = { avatarOnly: false };
+            ws.send(JSON.stringify({
+                type: 'updateProfile',
+                newUsername: newNickname,
+                newAvatar: newAvatarUrl
+            }));
         } else if (!newNickname) {
             alert('请输入昵称');
-        } else {
-            if (newAvatarUrl) {
-                currentAvatar = newAvatarUrl;
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({
-                        type: 'updateProfile',
-                        newUsername: currentUsername,
-                        newAvatar: newAvatarUrl
-                    }));
-                }
-                updateAvatarPreview();
-                alert('头像已更新！');
-                settingsPanel.classList.remove('active');
-            } else {
-                alert('没有修改任何设置');
+        } else if (newAvatarUrl) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                alert('连接已断开，请刷新页面后重试');
+                return;
             }
+            pendingProfileChange = { avatarOnly: true };
+            ws.send(JSON.stringify({
+                type: 'updateProfile',
+                newUsername: currentUsername,
+                newAvatar: newAvatarUrl
+            }));
+        } else {
+            alert('没有修改任何设置');
         }
         
         newAvatarUrl = '';
@@ -793,7 +781,18 @@ document.addEventListener('DOMContentLoaded', function() {
         roomPanel.classList.toggle('active');
     });
 
-    function login() {
+    async function checkNicknamePolicy(name) {
+        try {
+            const response = await fetch('/api/nickname/check?name=' + encodeURIComponent(name));
+            const data = await response.json();
+            return data && typeof data.ok === 'boolean' ? data : { ok: true };
+        } catch (error) {
+            // 检查接口不可用时交给服务端最终校验
+            return { ok: true };
+        }
+    }
+
+    async function login() {
         const username = usernameInput.value.trim();
         
         if (!username) {
@@ -817,8 +816,19 @@ document.addEventListener('DOMContentLoaded', function() {
 
         loginInProgress = true;
         loginBtn.disabled = true;
-        loginBtn.textContent = '连接中...';
+        loginBtn.textContent = '检查中...';
 
+        const nicknameCheck = await checkNicknamePolicy(username);
+        if (!nicknameCheck.ok) {
+            alert(nicknameCheck.message || '昵称不合规，请更换');
+            loginInProgress = false;
+            loginBtn.disabled = false;
+            loginBtn.textContent = '进入聊天室';
+            usernameInput.focus();
+            return;
+        }
+
+        loginBtn.textContent = '连接中...';
         currentUsername = username;
         const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const socket = new WebSocket(wsProtocol + '//' + window.location.host);
@@ -911,6 +921,24 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
                 usernameInput.focus();
                 break;
+            case 'profileUpdated': {
+                const oldUsername = currentUsername;
+                currentUsername = data.username || currentUsername;
+                if (data.avatar) currentAvatar = data.avatar;
+
+                allMessages.forEach(msg => {
+                    if (msg.username === oldUsername) msg.username = currentUsername;
+                    if (msg.isPrivate && msg.toUser === oldUsername) msg.toUser = currentUsername;
+                });
+
+                if (nicknameInput) nicknameInput.value = currentUsername;
+                refreshMessagesWithDateDividers();
+                updateAvatarPreview();
+                alert(pendingProfileChange && pendingProfileChange.avatarOnly ? '头像已更新！' : '设置已保存！');
+                pendingProfileChange = null;
+                settingsPanel.classList.remove('active');
+                break;
+            }
             case 'message':
                 allMessages.push(data);
                 addMessage(data);
@@ -1119,7 +1147,15 @@ document.addEventListener('DOMContentLoaded', function() {
                 handleJoinRoomFailed(data);
                 break;
             case 'error':
-                if (data.message) addSystemMessage('⚠️ ' + data.message);
+                if (data.message) {
+                    if (settingsPanel.classList.contains('active')) {
+                        alert(data.message);
+                        nicknameInput.value = currentUsername;
+                        pendingProfileChange = null;
+                    } else {
+                        addSystemMessage('⚠️ ' + data.message);
+                    }
+                }
                 break;
         }
     }

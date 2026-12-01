@@ -1014,6 +1014,21 @@
             color: #64748b;
         }
 
+        .login-hint {
+            max-width: 280px;
+            margin: -4px auto 4px;
+            color: #94a3b8;
+            font-size: 12px;
+            line-height: 1.5;
+            text-align: center;
+        }
+
+        .login-box button:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+            transform: none;
+        }
+
         .login-box button {
             background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 50%, #6d28d9 100%);
             color: white;
@@ -6090,6 +6105,7 @@
         <div class="login-box">
             <h2>欢迎来到聊天室</h2>
             <input type="text" id="usernameInput" placeholder="输入你的昵称" maxlength="20" autocomplete="off">
+            <div class="login-hint">昵称不能包含违规词或真实姓名</div>
             <button id="loginBtn">进入聊天室</button>
         </div>
     </div>
